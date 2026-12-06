@@ -18,7 +18,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'transcript_search',
     description:
-      'Search a single Antigravity conversation transcript locally (read-only) by keywords, code identifiers, error codes, file paths, or CJK phrases.',
+      'Search a single Antigravity conversation transcript locally (read-only) by keywords, code identifiers, error codes, file paths, or CJK phrases. Prefer this after /compact instead of reading raw transcript*.jsonl.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -74,7 +74,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'transcript_read_steps',
     description:
-      'Read an inclusive range of steps from a single conversation transcript locally (read-only) within a bounded character budget.',
+      'Read an inclusive range of steps from a single conversation transcript locally (read-only) within a bounded <=4KB response budget, with next_step pagination.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -113,7 +113,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'transcript_timeline',
     description:
-      'List recent high-level timeline entries (user messages, file references, or all steps) for a single conversation transcript locally (read-only).',
+      'List recent high-level timeline entries (user messages, file references, or all steps) for a single conversation transcript locally (read-only) to locate step_index ranges after /compact.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -392,6 +392,15 @@ export function fitPayloadToByteLimit(payload, maxBytes = MAX_RESPONSE_BYTES) {
     if (Array.isArray(item.files) && item.files.length > 0) {
       item.files = [];
     }
+    if (typeof item.source === 'string' && item.source.length > 64) {
+      item.source = clipChars(item.source, 64);
+    }
+    if (typeof item.type === 'string' && item.type.length > 64) {
+      item.type = clipChars(item.type, 64);
+    }
+    if (typeof item.created_at === 'string' && item.created_at.length > 64) {
+      item.created_at = clipChars(item.created_at, 64);
+    }
     const fullItemText = typeof item[textKey] === 'string' ? item[textKey] : '';
     if (listKey === 'steps') {
       item.truncated = true;
@@ -402,6 +411,11 @@ export function fitPayloadToByteLimit(payload, maxBytes = MAX_RESPONSE_BYTES) {
     });
     if (fittedJson !== null) {
       return { text: fittedJson, payload: JSON.parse(fittedJson), trimmed: true };
+    }
+    if (listKey === 'steps') {
+      const errPayload = { ok: false, error: 'Step metadata exceeds 4096-byte response budget' };
+      const errText = JSON.stringify(errPayload);
+      return { text: errText, payload: errPayload, trimmed: true };
     }
     applySlicedList(0);
   }
@@ -606,6 +620,7 @@ export function executeToolCall(name, rawArgs, opts = {}) {
 
     const fitted = fitPayloadToByteLimit(result, MAX_RESPONSE_BYTES);
     return {
+      isError: fitted.payload?.ok === false,
       content: [{ type: 'text', text: fitted.text }],
     };
   } catch (err) {

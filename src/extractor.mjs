@@ -242,6 +242,13 @@ export function extractReferencedFiles(rawObj) {
   return Array.from(files);
 }
 
+function capMetaField(value, maxChars = 64) {
+  const raw = getStringField(value);
+  if (!raw) return '';
+  const singleLine = raw.replace(/[\r\n\0]+/g, ' ').trim();
+  return singleLine.length <= maxChars ? singleLine : singleLine.slice(0, maxChars);
+}
+
 /**
  * Normalize a raw transcript step object into an indexable record, or return null if invalid.
  */
@@ -250,9 +257,9 @@ export function normalizeStepRecord(rawObj) {
   if (!Number.isInteger(rawObj.step_index) || rawObj.step_index < 0) return null;
 
   const stepIndex = rawObj.step_index;
-  const source = getStringField(rawObj.source) || 'UNKNOWN';
-  const type = getStringField(rawObj.type) || 'UNKNOWN';
-  const createdAt = getStringField(rawObj.created_at);
+  const source = capMetaField(rawObj.source, 64) || 'UNKNOWN';
+  const type = capMetaField(rawObj.type, 64) || 'UNKNOWN';
+  const createdAt = capMetaField(rawObj.created_at, 64);
   const files = extractReferencedFiles(rawObj);
 
   let rawText = '';
@@ -442,24 +449,27 @@ export function parseJsonlFd(fd, startByteOffset, fileSize, onRecord, options = 
     const trimmed = lineStr.trim();
     if (!trimmed) return;
 
+    let parsed;
     try {
-      const parsed = JSON.parse(trimmed);
-      if (!isPlainObject(parsed)) {
-        skippedLines += 1;
-        return;
-      }
-      const normalized = normalizeStepRecord(parsed);
-      if (!normalized) {
-        skippedLines += 1;
-        return;
-      }
-      if (typeof onRecord === 'function') {
-        onRecord(normalized);
-      }
-      processedLines += 1;
+      parsed = JSON.parse(trimmed);
     } catch {
       skippedLines += 1;
+      return;
     }
+
+    if (!isPlainObject(parsed)) {
+      skippedLines += 1;
+      return;
+    }
+    const normalized = normalizeStepRecord(parsed);
+    if (!normalized) {
+      skippedLines += 1;
+      return;
+    }
+    if (typeof onRecord === 'function') {
+      onRecord(normalized);
+    }
+    processedLines += 1;
   };
 
   while (readPos < endOffset) {
@@ -511,8 +521,17 @@ export function parseJsonlFd(fd, startByteOffset, fileSize, onRecord, options = 
     if (!trimmed) {
       nextByteOffset = lineStartOffset + tailLen;
     } else {
+      let parsed;
+      let validJson = false;
       try {
-        const parsed = JSON.parse(trimmed);
+        parsed = JSON.parse(trimmed);
+        validJson = true;
+      } catch {
+        // Incomplete trailing partial line without '\n': hold back nextByteOffset before this tail
+        nextByteOffset = lineStartOffset;
+      }
+
+      if (validJson) {
         if (!isPlainObject(parsed)) {
           skippedLines += 1;
         } else {
@@ -527,9 +546,6 @@ export function parseJsonlFd(fd, startByteOffset, fileSize, onRecord, options = 
           }
         }
         nextByteOffset = lineStartOffset + tailLen;
-      } catch {
-        // Incomplete trailing partial line without '\n': hold back nextByteOffset before this tail
-        nextByteOffset = lineStartOffset;
       }
     }
   }

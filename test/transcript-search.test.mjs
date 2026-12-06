@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -13,7 +15,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -39,6 +41,7 @@ import {
   extractReferencedFiles,
   normalizeStepRecord,
   parseJsonlBuffer,
+  parseJsonlFd,
 } from '../src/extractor.mjs';
 import {
   getTranscriptTimeline,
@@ -576,6 +579,20 @@ describe('5. English, Code Identifiers, Paths, and CJK Search', () => {
         created_at: '2026-12-01T10:04:00Z',
         content: '确认甲乙丙完整命中。',
       },
+      {
+        step_index: 5,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T10:05:00Z',
+        content: 'ホットコーヒーを提供しています。',
+      },
+      {
+        step_index: 6,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T10:06:00Z',
+        content: 'コ ヒ ー ばらばら / ヒーターとコップ。',
+      },
     ]);
 
     for (const q of ['SQLite', 'SQLite数据库', '使用SQLite', 'sqlite 数据']) {
@@ -587,6 +604,9 @@ describe('5. English, Code Identifiers, Paths, and CJK Search', () => {
     assert.deepEqual(searchTranscript(convId, '修复ECONNREFUSED', {}, envOpts).hits.map(h => h.step_index), [1]);
     assert.deepEqual(searchTranscript(convId, 'テスト', {}, envOpts).hits.map(h => h.step_index), [2]);
     assert.deepEqual(searchTranscript(convId, '인덱스', {}, envOpts).hits.map(h => h.step_index), [2]);
+
+    // Katakana long-vowel mark (U+30FC ー) stays attached to its Kana run without non-adjacent false matches
+    assert.deepEqual(searchTranscript(convId, 'コーヒー', {}, envOpts).hits.map(h => h.step_index), [5]);
 
     // Cross-punctuation guard: "甲乙，...乙丙" must NOT match "甲乙丙"
     const phraseHits = searchTranscript(convId, '甲乙丙', {}, envOpts);
@@ -819,6 +839,46 @@ describe('7. Noise Reduction & Hard 4096-Byte Budget', () => {
     assert.ok(wideJson.steps.length >= 1 && wideJson.steps.length <= 50);
     assert.equal(Number.isInteger(wideJson.next_step), true);
 
+    // Oversized source/type metadata must be capped so pagination always advances
+    const hugeMetaConv = 'conv-test-008c';
+    writeConversationLog(brainDir, hugeMetaConv, 'transcript_full.jsonl', [
+      {
+        step_index: 0,
+        source: 'S'.repeat(5000),
+        type: 'T'.repeat(5000),
+        created_at: 'C'.repeat(5000),
+        content: 'step zero body',
+      },
+      {
+        step_index: 1,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T10:01:00Z',
+        content: 'step one body',
+      },
+    ]);
+    const metaRead = executeToolCall(
+      'transcript_read_steps',
+      { conversation_id: hugeMetaConv, start_step: 0, end_step: 1 },
+      envOpts,
+    );
+    assert.notEqual(metaRead.isError, true);
+    const metaPayload = JSON.parse(metaRead.content[0].text);
+    assert.equal(metaPayload.steps.length, 2);
+    assert.ok(metaPayload.steps[0].source.length <= 64);
+
+    // parseJsonlFd must propagate callback/storage errors instead of swallowing them as skippedLines
+    const errLogPath = join(brainDir, 'callback-err.jsonl');
+    writeFileSync(errLogPath, JSON.stringify({ step_index: 0, source: 'USER', type: 'USER_INPUT', content: 'ok' }) + '\n', 'utf8');
+    const errFd = openSync(errLogPath, 'r');
+    try {
+      assert.throws(() => parseJsonlFd(errFd, 0, statSync(errLogPath).size, () => {
+        throw new Error('DB_WRITE_ABORT');
+      }), /DB_WRITE_ABORT/);
+    } finally {
+      closeSync(errFd);
+    }
+
     // Control-char key expansion must never produce truncated invalid JSON
     const hugeControlKey = '\u0001'.repeat(3000);
     const ctrlErr = executeToolCall(
@@ -937,6 +997,17 @@ describe('8. Path Traversal & Symlink Escape Blocking', () => {
       () => syncConversationIndex('conv-overlap', { brainDir, dataDir: brainDir }),
       err => err && err.code === 'CACHE_BRAIN_OVERLAP',
     );
+
+    // Case-variant alias on case-insensitive volumes (e.g. macOS APFS) must also be rejected
+    const mixedBrain = join(dirname(brainDir), 'CaseAliasBrain');
+    mkdirSync(mixedBrain, { recursive: true });
+    const aliasProbe = join(dirname(brainDir), 'casealiasbrain');
+    if (existsSync(aliasProbe)) {
+      assert.throws(
+        () => assertCacheOutsideBrainDir(join(aliasProbe, 'cache'), mixedBrain),
+        err => err && err.code === 'CACHE_BRAIN_OVERLAP',
+      );
+    }
   });
 });
 
@@ -1049,6 +1120,15 @@ describe('10. Packaging Scripts (install, uninstall, privacy-scan)', () => {
     assert.equal(existsSync(join(targetDir, 'test')), false);
     assert.equal(existsSync(join(targetDir, 'scripts')), false);
     assert.equal(existsSync(join(targetDir, '.git')), false);
+
+    // Installing over a separate git checkout containing .git must be refused
+    const anotherGitCheckout = join(root, 'other-checkout');
+    mkdirSync(join(anotherGitCheckout, '.git'), { recursive: true });
+    writeFileSync(join(anotherGitCheckout, 'plugin.json'), JSON.stringify({ name: PLUGIN_ID }), 'utf8');
+    assert.throws(
+      () => installPlugin({ repoRoot: REPO_ROOT, targetDir: anotherGitCheckout }),
+      /\.git/,
+    );
 
     // Seed cache artifact and run CLI uninstall --purge-data
     const cacheDir = join(dataDir, 'cache');

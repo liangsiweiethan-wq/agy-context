@@ -1,7 +1,7 @@
 {
   "name": "agy-transcript-search",
   "displayName": "AGY Transcript Search",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Zero-dependency local MCP plugin for strictly read-only, incremental SQLite FTS5 search across Antigravity conversation transcripts. Supports Chinese/English matching, step range reading, and timelines with compact <=4096-byte responses.",
   "logo": "assets/logo.svg",
   "author": "liangsiweiethan-wq",

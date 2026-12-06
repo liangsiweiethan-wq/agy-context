@@ -1,6 +1,6 @@
 {
   "name": "agy-transcript-search",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Zero-dependency local MCP plugin for strictly read-only incremental SQLite FTS5 search across Antigravity transcripts.",
   "type": "module",
   "engines": {

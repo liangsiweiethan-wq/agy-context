@@ -24,7 +24,7 @@ import {
 } from './tokenizer.mjs';
 import { parseJsonlFd } from './extractor.mjs';
 
-const SCHEMA_VERSION = '2';
+const SCHEMA_VERSION = '3';
 const FINGERPRINT_WINDOW_BYTES = 4096;
 const MAX_READ_STEPS_RETURN = 50;
 const VALID_ROLES = new Set(['all', 'user', 'assistant', 'error', 'tool', 'system']);

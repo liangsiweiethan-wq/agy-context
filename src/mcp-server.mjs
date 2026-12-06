@@ -6,7 +6,7 @@ import { executeToolCall, TOOL_DEFINITIONS } from './tools.mjs';
 
 export const SERVER_INFO = Object.freeze({
   name: 'agy-transcript-search',
-  version: '1.0.0',
+  version: '1.0.1',
 });
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
@@ -24,9 +24,8 @@ function isPlainObject(value) {
 
 function isValidJsonRpcId(id) {
   return (
-    id === null ||
     typeof id === 'string' ||
-    (typeof id === 'number' && Number.isFinite(id))
+    (typeof id === 'number' && Number.isInteger(id))
   );
 }
 
@@ -78,6 +77,7 @@ export function createMcpServer(opts = {}) {
     }
   }
 
+  let hasInitialize = false;
   let initialized = false;
   let negotiatedProtocolVersion = null;
 
@@ -118,7 +118,9 @@ export function createMcpServer(opts = {}) {
     // JSON-RPC 2.0 notifications have no id and MUST NOT produce a response.
     if (!hasId) {
       if (method === 'notifications/initialized') {
-        initialized = true;
+        if (hasInitialize) {
+          initialized = true;
+        }
       } else if (method === 'notifications/cancelled') {
         // Safe no-op for synchronous/fast local tool calls.
       }
@@ -131,6 +133,7 @@ export function createMcpServer(opts = {}) {
       const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested)
         ? requested
         : DEFAULT_PROTOCOL_VERSION;
+      hasInitialize = true;
       initialized = true;
       negotiatedProtocolVersion = protocolVersion;
       return {
@@ -155,7 +158,7 @@ export function createMcpServer(opts = {}) {
     }
 
     if (method === 'tools/list') {
-      if (!initialized) {
+      if (!hasInitialize || !initialized) {
         return makeErrorResponse(rawId, -32002, 'Server not initialized');
       }
       return {
@@ -168,7 +171,7 @@ export function createMcpServer(opts = {}) {
     }
 
     if (method === 'tools/call') {
-      if (!initialized) {
+      if (!hasInitialize || !initialized) {
         return makeErrorResponse(rawId, -32002, 'Server not initialized');
       }
       if (!isPlainObject(msg.params)) {
@@ -234,11 +237,18 @@ export function createMcpServer(opts = {}) {
     }
 
     if (Array.isArray(parsed)) {
-      if (negotiatedProtocolVersion === '2025-06-18') {
+      if (!hasInitialize) {
         return makeErrorResponse(
           null,
           -32600,
-          'Invalid Request: batch requests are not supported in protocol version 2025-06-18',
+          'Invalid Request: batch requests are not allowed before initialize',
+        );
+      }
+      if (negotiatedProtocolVersion && negotiatedProtocolVersion >= '2025-06-18') {
+        return makeErrorResponse(
+          null,
+          -32600,
+          `Invalid Request: batch requests are not supported in protocol version ${negotiatedProtocolVersion}`,
         );
       }
       if (parsed.length === 0) {

@@ -7,6 +7,7 @@ import {
   mkdirSync,
   openSync,
   realpathSync,
+  statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -145,6 +146,31 @@ export function resolveCacheDir(opts = {}) {
   return resolve(join(resolveDataDir(opts), 'cache'));
 }
 
+function getRealIdentity(targetPath) {
+  try {
+    const real = realpathSync(targetPath);
+    const st = statSync(real);
+    return `${String(st.dev)}:${String(st.ino)}`;
+  } catch {
+    return null;
+  }
+}
+
+function collectExistingAncestorIdentities(targetPath) {
+  const identities = new Set();
+  let probe = resolve(targetPath);
+  while (true) {
+    const identity = getRealIdentity(probe);
+    if (identity) {
+      identities.add(identity);
+    }
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  return identities;
+}
+
 /**
  * Ensure the cache directory and brain directory never nest or overlap.
  */
@@ -164,6 +190,30 @@ export function assertCacheOutsideBrainDir(cacheDir, brainDir) {
       'Cache directory must not be inside or contain brain directory',
       'CACHE_BRAIN_OVERLAP',
     );
+  }
+
+  // Also compare filesystem dev/ino identities across existing ancestors so case-insensitive
+  // volumes (e.g. APFS on macOS) and mount aliases cannot bypass path containment checks.
+  const brainIdentity = getRealIdentity(realBrain);
+  if (brainIdentity) {
+    const cacheAncestors = collectExistingAncestorIdentities(cacheDir);
+    if (cacheAncestors.has(brainIdentity)) {
+      throw makeCodedError(
+        'Cache directory must not be inside or contain brain directory',
+        'CACHE_BRAIN_OVERLAP',
+      );
+    }
+  }
+
+  const cacheIdentity = getRealIdentity(realCache);
+  if (cacheIdentity) {
+    const brainAncestors = collectExistingAncestorIdentities(brainDir);
+    if (brainAncestors.has(cacheIdentity)) {
+      throw makeCodedError(
+        'Cache directory must not be inside or contain brain directory',
+        'CACHE_BRAIN_OVERLAP',
+      );
+    }
   }
 }
 

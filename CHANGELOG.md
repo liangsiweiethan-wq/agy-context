@@ -4,6 +4,15 @@ All notable changes to `agy-transcript-search` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-06
+
+### Fixed
+
+- **Node 22 CI & Stdio Test Compatibility (`test/mcp-stdio.test.mjs`)**: Filtered Node 22's companion `(Use \`<bin> --trace-warnings ...\` to show where the warning was created)` hint line when `ExperimentalWarning: SQLite` is emitted on stderr.
+- **Katakana Long-Vowel Mark Indexing (`src/tokenizer.mjs`, `src/store.mjs`)**: Included `U+30FC` (`ー`) and `U+FF70` (`ｰ`) in `CJK_RUN_RE` and bumped `SCHEMA_VERSION` to `'3'` so Katakana words such as `コーヒー` / `サーバー` stay contiguous instead of breaking into non-adjacent fragments.
+- **Installer Checkout & APFS Case-Alias Isolation (`scripts/install.mjs`, `src/paths.mjs`)**: Blocked installing over directories containing `.git` or overlapping repository `dev`/`ino` identities, and upgraded `assertCacheOutsideBrainDir()` with ancestor `dev`/`ino` checks so case-insensitive APFS aliases cannot bypass `cache/` vs `brain/` isolation.
+- **Parser Error Propagation, Metadata Budgeting & MCP Lifecycle Hardening (`src/extractor.mjs`, `src/tools.mjs`, `src/mcp-server.mjs`)**: Moved `onRecord()` outside JSON parse error recovery in `parseJsonlFd()`, bounded `source`/`type`/`created_at` metadata fields so `transcript_read_steps` pagination always advances, rejected `null`/non-integer JSON-RPC IDs (`-32600`), guarded `notifications/initialized` and pre-init/post-`2025-06-18` batches (`2025-11-25`), and sharpened post-`/compact` tool descriptions.
+
 ## [1.0.0] - 2026-12-06
 
 ### Added

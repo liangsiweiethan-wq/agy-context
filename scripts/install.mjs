@@ -9,6 +9,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
@@ -165,6 +166,29 @@ function isSameOrAncestor(candidateDir, childDir) {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
+function getRealIdentity(targetPath) {
+  try {
+    const real = realpathSync(targetPath);
+    const st = statSync(real);
+    return `${String(st.dev)}:${String(st.ino)}`;
+  } catch {
+    return null;
+  }
+}
+
+function collectAncestorIdentities(targetPath) {
+  const identities = new Set();
+  let probe = resolve(targetPath);
+  while (true) {
+    const id = getRealIdentity(probe);
+    if (id) identities.add(id);
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  return identities;
+}
+
 function assertSafeTargetDir(targetDir, repoRoot) {
   if (typeof targetDir !== 'string' || !targetDir.trim()) {
     throw new Error('Target directory must be a non-empty path.');
@@ -205,6 +229,15 @@ function assertSafeTargetDir(targetDir, repoRoot) {
     );
   }
 
+  const repoId = getRealIdentity(resolvedRepo);
+  if (repoId && collectAncestorIdentities(resolvedTarget).has(repoId)) {
+    throw new Error(`Refusing to install inside source repository tree: "${resolvedTarget}"`);
+  }
+  const targetId = getRealIdentity(resolvedTarget);
+  if (targetId && collectAncestorIdentities(resolvedRepo).has(targetId)) {
+    throw new Error(`Refusing to install into repository or its ancestor: "${resolvedTarget}"`);
+  }
+
   const existing = lstatOrNull(resolvedTarget);
   if (existing) {
     if (existing.isSymbolicLink()) {
@@ -212,6 +245,9 @@ function assertSafeTargetDir(targetDir, repoRoot) {
     }
     if (!existing.isDirectory()) {
       throw new Error(`Target path exists and is not a directory: "${resolvedTarget}"`);
+    }
+    if (lstatOrNull(join(resolvedTarget, '.git'))) {
+      throw new Error(`Refusing to overwrite directory containing ".git": "${resolvedTarget}"`);
     }
     const existingEntries = readdirSync(resolvedTarget);
     if (existingEntries.length > 0) {
@@ -374,7 +410,7 @@ export function installPlugin({
 
     const existing = lstatOrNull(resolvedTarget);
     if (existing) {
-      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+      if (existing.isSymbolicLink() || !existing.isDirectory() || lstatOrNull(join(resolvedTarget, '.git'))) {
         throw new Error(`Refusing unsafe target path during swap: "${resolvedTarget}"`);
       }
       backupDir = join(

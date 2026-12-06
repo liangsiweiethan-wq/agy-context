@@ -322,10 +322,24 @@ describe('MCP Stdio Server End-to-End', () => {
     child.stdin.end();
     const exited = await exitPromise;
     assert.equal(exited.code, 0);
-    const unexpectedStderr = rpc
+    const stderrLines = rpc
       .getStderr()
       .split(/\r?\n/)
-      .filter(line => line.trim() && !/ExperimentalWarning.*SQLite/i.test(line));
+      .map(line => line.trim())
+      .filter(Boolean);
+    const sawSqliteExperimentalWarning = stderrLines.some(line =>
+      /ExperimentalWarning.*SQLite/i.test(line),
+    );
+    const unexpectedStderr = stderrLines.filter(line => {
+      if (/ExperimentalWarning.*SQLite/i.test(line)) return false;
+      if (
+        sawSqliteExperimentalWarning &&
+        /^\(Use `\S+ --trace-warnings \.\.\.` to show where the warning was created\)$/.test(line)
+      ) {
+        return false;
+      }
+      return true;
+    });
     assert.deepEqual(unexpectedStderr, []);
   });
 
@@ -334,7 +348,14 @@ describe('MCP Stdio Server End-to-End', () => {
     assert.equal(server.serverInfo.name, SERVER_INFO.name);
     assert.equal(server.tools.length, 3);
 
-    // Pre-initialize rejection (-32002)
+    // Bare notifications/initialized before initialize must NOT unlock tools (-32002)
+    const bareInitNotif = await server.dispatchMessage({
+      jsonrpc: '2.0',
+      method: 'notifications/initialized',
+    });
+    assert.equal(bareInitNotif, null);
+
+    // Pre-initialize rejection (-32002) and pre-init batch rejection (-32600)
     const preInitCall = await server.dispatchMessage({
       jsonrpc: '2.0',
       id: 'pre-1',
@@ -343,20 +364,31 @@ describe('MCP Stdio Server End-to-End', () => {
     });
     assert.equal(preInitCall.error.code, -32002);
 
+    const preInitBatch = await server.dispatchMessage([
+      { jsonrpc: '2.0', id: 'pb-1', method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    ]);
+    assert.equal(preInitBatch.error.code, -32600);
+
+    // Invalid request IDs (null and non-integer float -> -32600)
+    const nullIdRes = await server.dispatchMessage({ jsonrpc: '2.0', id: null, method: 'ping' });
+    assert.equal(nullIdRes.error.code, -32600);
+    const floatIdRes = await server.dispatchMessage({ jsonrpc: '2.0', id: 1.5, method: 'ping' });
+    assert.equal(floatIdRes.error.code, -32600);
+
     // Missing or invalid jsonrpc version (-32600)
     const missingRpc = await server.dispatchMessage({ id: 'bad-1', method: 'ping' });
     assert.equal(missingRpc.error.code, -32600);
     const wrongRpc = await server.dispatchMessage({ jsonrpc: '1.0', id: 'bad-2', method: 'ping' });
     assert.equal(wrongRpc.error.code, -32600);
 
-    // Initialize under 2025-06-18 (batches disallowed in 2025-06-18)
+    // Initialize under 2025-11-25 (batches disallowed in >= 2025-06-18)
     const initRes = await server.dispatchMessage({
       jsonrpc: '2.0',
       id: 'init-1',
       method: 'initialize',
-      params: { protocolVersion: '2025-06-18' },
+      params: { protocolVersion: '2025-11-25' },
     });
-    assert.equal(initRes.result.protocolVersion, '2025-06-18');
+    assert.equal(initRes.result.protocolVersion, '2025-11-25');
     await server.dispatchMessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
 
     const batchErr = await server.dispatchMessage([
