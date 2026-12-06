@@ -398,6 +398,7 @@ export function syncConversationIndex(conversationId, opts = {}) {
         ok: false,
         found: true,
         timedOut: true,
+        partial: true,
         conversationId: validId,
       };
     }

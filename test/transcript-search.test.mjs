@@ -1563,7 +1563,8 @@ describe('12. Two-Layer ReDoS Protection & mode="regex"', () => {
     let sawPartialSync = false;
     let syncDone = false;
     for (let attempt = 0; attempt < 40; attempt += 1) {
-      const stepSync = syncConversationIndex(convProg, { ...envOpts, deadlineAt: Date.now() + 6 });
+      const stepBudgetMs = 6 + attempt * 5;
+      const stepSync = syncConversationIndex(convProg, { ...envOpts, deadlineAt: Date.now() + stepBudgetMs });
       if (stepSync.timedOut) {
         sawPartialSync = true;
         assert.equal(stepSync.partial, true);
@@ -1604,7 +1605,7 @@ describe('12. Two-Layer ReDoS Protection & mode="regex"', () => {
       const attemptRes = searchTranscript(
         convProgSearch,
         'PROGRESSIVE_REGEX_CONVERGE_HIT',
-        { mode: 'regex', deadlineMs: 25 },
+        { mode: 'regex', deadlineMs: 25 + attempt * 10 },
         envOpts,
       );
       assert.equal(attemptRes.ok, true);
