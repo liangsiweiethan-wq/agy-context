@@ -252,7 +252,7 @@ function openCacheDatabase(dbPath, opts = {}) {
       db.exec(SCHEMA_SQL);
     }
     verifyAndEnforcePrivateDbFiles(dbPath);
-    return { db, hasCompleteSchema, meta, corruptRecovered: false };
+    return { db, hasCompleteSchema, hadAnyTables: hasAnyTables, meta, corruptRecovered: false };
   } catch (err) {
     closeDbQuietly(db);
     if (!isGenuineCorruptionError(err)) {
@@ -268,6 +268,7 @@ function openCacheDatabase(dbPath, opts = {}) {
       return {
         db: freshDb,
         hasCompleteSchema: false,
+        hadAnyTables: false,
         meta: Object.create(null),
         corruptRecovered: true,
       };
@@ -546,14 +547,15 @@ export function syncConversationIndex(conversationId, opts = {}) {
         };
       }
 
-      if (needsRebuild) {
+      const hasPreexistingState = Boolean(opened.hadAnyTables) || Object.keys(meta).length > 0;
+      if (needsRebuild && hasPreexistingState) {
         db.exec(
           'DROP INDEX IF EXISTS idx_steps_noise_step; DROP TABLE IF EXISTS steps_fts; DROP TABLE IF EXISTS steps; DROP TABLE IF EXISTS meta;'
         );
         db.exec(SCHEMA_SQL);
       }
 
-      const shouldVacuum = needsRebuild || meta.vacuum_pending === '1';
+      const shouldVacuum = (needsRebuild && hasPreexistingState) || meta.vacuum_pending === '1';
 
       const readFromOffset = needsRebuild ? 0 : savedByteOffset;
       const deleteFtsStmt = db.prepare('DELETE FROM steps_fts WHERE rowid = ?');
@@ -2381,16 +2383,20 @@ export function searchAcrossSessions(query, options = {}, envOpts = {}) {
   const perSessionCandidateCap = Math.max(limit, 12);
   let stageRes = { totalMatches: 0, candidates: [] };
 
+  const syncDeadlineAt = Number.isFinite(deadlineAt) && (deadlineAt - Date.now() > 400)
+    ? (deadlineAt - 250)
+    : deadlineAt;
+
   try {
     for (let i = 0; i < listed.sessions.length; i += 1) {
-      if (Date.now() >= deadlineAt) {
+      if (Date.now() >= syncDeadlineAt) {
         partial = true;
         break;
       }
       const session = listed.sessions[i];
       let sync = null;
       try {
-        if (session.size_bytes > LARGE_COLD_SESSION_BYTES && !isWarmCacheUpToDate(session.conversation_id, envOpts, deadlineAt)) {
+        if (session.size_bytes > LARGE_COLD_SESSION_BYTES && !isWarmCacheUpToDate(session.conversation_id, envOpts, syncDeadlineAt)) {
           skippedLarge += 1;
           partial = true;
           continue;
@@ -2398,7 +2404,7 @@ export function searchAcrossSessions(query, options = {}, envOpts = {}) {
         sync = syncConversationIndex(session.conversation_id, {
           ...envOpts,
           maxColdBytes: LARGE_COLD_SESSION_BYTES,
-          deadlineAt,
+          deadlineAt: syncDeadlineAt,
           keepOpen: true,
           skipCachePrune: true,
         });
