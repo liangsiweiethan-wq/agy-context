@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "fts": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/mcp-server.mjs"
+      ],
+      "env": {
+        "AGY_TRANSCRIPT_SEARCH_DATA_DIR": "${PLUGIN_DATA}"
+      },
+      "tools": {
+        "transcript_search": {
+          "eager": true
+        },
+        "transcript_read_steps": {
+          "eager": true
+        },
+        "transcript_timeline": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

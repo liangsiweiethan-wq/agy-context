@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node-version: [22, 24]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Syntax check
+        run: npm run check
+
+      - name: Run unit and MCP stdio tests
+        run: npm test
+
+      - name: Privacy and manifest scan
+        run: npm run privacy-check
+
+      - name: Clean install and uninstall smoke test
+        shell: bash
+        run: |
+          node --input-type=module <<'EOF'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+          import { tmpdir } from 'node:os';
+          import { join } from 'node:path';
+
+          const sandbox = mkdtempSync(join(tmpdir(), 'agy-transcript-search-smoke-'));
+          const targetDir = join(sandbox, 'plugins', 'agy-transcript-search');
+          const dataDir = join(sandbox, 'plugin_data', 'agy-transcript-search');
+
+          try {
+            execFileSync(process.execPath, ['scripts/install.mjs', '--target-dir', targetDir], {
+              stdio: 'inherit',
+            });
+
+            for (const rel of [
+              'plugin.json',
+              'mcp_config.json',
+              'package.json',
+              'LICENSE',
+              'assets/logo.svg',
+              'src/paths.mjs',
+              'src/tokenizer.mjs',
+              'src/extractor.mjs',
+              'src/store.mjs',
+              'src/tools.mjs',
+              'src/mcp-server.mjs',
+            ]) {
+              assert.equal(existsSync(join(targetDir, rel)), true, `Expected installed file: ${rel}`);
+            }
+
+            for (const excluded of ['.git', '.github', 'scripts', 'test', 'node_modules']) {
+              assert.equal(existsSync(join(targetDir, excluded)), false, `Unexpected non-runtime entry: ${excluded}`);
+            }
+
+            const cacheDir = join(dataDir, 'cache');
+            mkdirSync(cacheDir, { recursive: true });
+            writeFileSync(join(cacheDir, 'conv-smoke-001.sqlite'), '', 'utf8');
+            writeFileSync(join(dataDir, 'user-note.txt'), 'preserve', 'utf8');
+
+            execFileSync(
+              process.execPath,
+              ['scripts/uninstall.mjs', '--target-dir', targetDir, '--data-dir', dataDir, '--purge-data'],
+              { stdio: 'inherit' },
+            );
+
+            assert.equal(existsSync(targetDir), false, 'Target directory should be removed after uninstall');
+            assert.equal(existsSync(cacheDir), false, 'Cache directory should be removed when only sqlite files exist');
+            assert.equal(existsSync(join(dataDir, 'user-note.txt')), true, 'Unrelated user files in dataDir must be preserved');
+
+            // Verify clean full removal when dataDir has no unrelated files left
+            rmSync(join(dataDir, 'user-note.txt'));
+            mkdirSync(cacheDir, { recursive: true });
+            writeFileSync(join(cacheDir, 'conv-smoke-002.sqlite'), '', 'utf8');
+            execFileSync(process.execPath, ['scripts/install.mjs', '--target-dir', targetDir], { stdio: 'inherit' });
+            execFileSync(
+              process.execPath,
+              ['scripts/uninstall.mjs', '--target-dir', targetDir, '--data-dir', dataDir, '--purge-data'],
+              { stdio: 'inherit' },
+            );
+            assert.equal(existsSync(targetDir), false, 'Target directory should be removed after uninstall');
+            assert.equal(existsSync(dataDir), false, 'Empty data directory should be removed with --purge-data');
+          } finally {
+            rmSync(sandbox, { recursive: true, force: true });
+          }
+          EOF

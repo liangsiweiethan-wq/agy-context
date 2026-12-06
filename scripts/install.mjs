@@ -1,0 +1,486 @@
+#!/usr/bin/env node
+import {
+  copyFileSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+} from 'node:fs';
+import { createRequire } from 'node:module';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { PLUGIN_ID } from '../src/paths.mjs';
+
+const require = createRequire(import.meta.url);
+
+export const PLUGIN_NAME_RE = /^agy-[a-z0-9][a-z0-9-]{0,63}$/;
+export const MAX_MANIFEST_BYTES = 32 * 1024;
+export const REQUIRED_RUNTIME_ENTRIES = Object.freeze([
+  'plugin.json',
+  'mcp_config.json',
+  'package.json',
+  'src',
+  'assets',
+]);
+export const OPTIONAL_RUNTIME_ENTRIES = Object.freeze([
+  'LICENSE',
+  'README.md',
+  'README_EN.md',
+  'SECURITY.md',
+]);
+export const RUNTIME_ENTRIES = Object.freeze([
+  ...REQUIRED_RUNTIME_ENTRIES,
+  ...OPTIONAL_RUNTIME_ENTRIES,
+]);
+
+const SKIPPED_NESTED_FILES = new Set(['.DS_Store']);
+const FORBIDDEN_NESTED_DIRS = new Set(['.git', '.github', 'node_modules', 'test', 'scripts', 'tmp', 'dist-bundle']);
+const FORBIDDEN_FILE_SUFFIXES = ['.log', '.jsonl', '.sqlite', '.sqlite-wal', '.sqlite-shm', '.db'];
+
+function hasForbiddenSuffix(name) {
+  const lower = String(name || '').toLowerCase();
+  return FORBIDDEN_FILE_SUFFIXES.some(ext => lower.endsWith(ext));
+}
+
+function isSkippedOrExcludedFile(name) {
+  return SKIPPED_NESTED_FILES.has(name) || hasForbiddenSuffix(name);
+}
+
+function normalizePathForCompare(targetPath) {
+  const resolved = resolve(targetPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function getDefaultTargetDir(home = homedir()) {
+  return join(home, '.gemini', 'config', 'plugins', PLUGIN_ID);
+}
+
+export function checkNodeEnvironment(opts = {}) {
+  const versions = Object.hasOwn(opts, 'versions') ? opts.versions : process.versions;
+  const errors = [];
+  const rawVersion = String(versions?.node || '');
+  const parts = rawVersion.split('.').map(Number);
+  const major = parts[0];
+  const minor = parts[1];
+
+  if (!Number.isInteger(major) || !Number.isInteger(minor) || major < 22 || (major === 22 && minor < 5)) {
+    errors.push(`Node.js >= 22.5.0 is required (detected: ${rawVersion || 'unknown'}).`);
+  }
+
+  let fts5Supported = false;
+  let sqliteMod = Object.hasOwn(opts, 'sqlite') ? opts.sqlite : null;
+  if (!sqliteMod) {
+    try {
+      sqliteMod = require('node:sqlite');
+    } catch (err) {
+      errors.push(
+        `Built-in node:sqlite module is required (${err?.message || err}). Use Node.js >= 22.13.0 (or 22.5–22.12 with --experimental-sqlite).`,
+      );
+    }
+  }
+
+  if (sqliteMod) {
+    const DatabaseSync = sqliteMod.DatabaseSync;
+    if (typeof DatabaseSync !== 'function') {
+      errors.push('Built-in node:sqlite module must export DatabaseSync.');
+    } else {
+      let db = null;
+      try {
+        db = new DatabaseSync(':memory:');
+        db.exec('CREATE VIRTUAL TABLE __fts5_probe USING fts5(content);');
+        db.exec("INSERT INTO __fts5_probe(content) VALUES ('fts5 ok');");
+        fts5Supported = true;
+      } catch (err) {
+        errors.push(`SQLite FTS5 support is required in node:sqlite (${err?.message || err}).`);
+      } finally {
+        if (db) {
+          try {
+            db.close();
+          } catch {}
+        }
+      }
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    nodeVersion: rawVersion,
+    fts5Supported,
+    errors,
+  };
+}
+
+export function validatePluginManifest(manifestPath) {
+  let st;
+  try {
+    st = lstatSync(manifestPath);
+  } catch (err) {
+    throw new Error(`Missing plugin manifest at "${manifestPath}": ${err?.message || err}`);
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`plugin.json must not be a symlink: "${manifestPath}"`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`plugin.json must be a regular file: "${manifestPath}"`);
+  }
+  if (st.size >= MAX_MANIFEST_BYTES) {
+    throw new Error(`plugin.json must be smaller than ${MAX_MANIFEST_BYTES} bytes (got ${st.size} bytes).`);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  } catch (err) {
+    throw new Error(`plugin.json contains invalid JSON: ${err?.message || err}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('plugin.json root must be a JSON object.');
+  }
+  if (typeof parsed.name !== 'string' || !PLUGIN_NAME_RE.test(parsed.name) || parsed.name !== PLUGIN_ID) {
+    throw new Error(
+      `plugin.json "name" must equal "${PLUGIN_ID}" (got ${JSON.stringify(parsed.name)}).`,
+    );
+  }
+  return { manifest: parsed, size: st.size };
+}
+
+function lstatOrNull(targetPath) {
+  try {
+    return lstatSync(targetPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function isSameOrAncestor(candidateDir, childDir) {
+  const normCandidate = normalizePathForCompare(candidateDir);
+  const normChild = normalizePathForCompare(childDir);
+  const rel = relative(normCandidate, normChild);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function assertSafeTargetDir(targetDir, repoRoot) {
+  if (typeof targetDir !== 'string' || !targetDir.trim()) {
+    throw new Error('Target directory must be a non-empty path.');
+  }
+  const resolvedTarget = resolve(targetDir);
+  const normTarget = normalizePathForCompare(resolvedTarget);
+  const resolvedRepo = resolve(repoRoot);
+  const resolvedHome = resolve(homedir());
+  const resolvedTmp = resolve(tmpdir());
+  const root = parse(resolvedTarget).root;
+
+  if (
+    normTarget === normalizePathForCompare(root) ||
+    normalizePathForCompare(dirname(resolvedTarget)) === normalizePathForCompare(root)
+  ) {
+    throw new Error(`Refusing to install into root or top-level path: "${resolvedTarget}"`);
+  }
+  if (
+    normTarget === normalizePathForCompare(resolvedHome) ||
+    normTarget === normalizePathForCompare(resolvedTmp)
+  ) {
+    throw new Error(`Refusing to install directly into home or temp root directory: "${resolvedTarget}"`);
+  }
+  const protectedDirs = [
+    join(resolvedHome, '.gemini'),
+    join(resolvedHome, '.gemini', 'config'),
+    join(resolvedHome, '.gemini', 'config', 'plugins'),
+    join(resolvedHome, '.gemini', 'antigravity'),
+    join(resolvedHome, '.gemini', 'antigravity', 'plugin_data'),
+    join(resolvedHome, '.gemini', 'antigravity', 'brain'),
+  ];
+  if (protectedDirs.some(dir => normalizePathForCompare(dir) === normTarget)) {
+    throw new Error(`Refusing to install directly into shared Antigravity directory: "${resolvedTarget}"`);
+  }
+  if (isSameOrAncestor(resolvedTarget, resolvedRepo) || isSameOrAncestor(resolvedRepo, resolvedTarget)) {
+    throw new Error(
+      `Refusing to install into repository, its subdirectory, or its ancestor: "${resolvedTarget}"`,
+    );
+  }
+
+  const existing = lstatOrNull(resolvedTarget);
+  if (existing) {
+    if (existing.isSymbolicLink()) {
+      throw new Error(`Refusing symlink target directory: "${resolvedTarget}"`);
+    }
+    if (!existing.isDirectory()) {
+      throw new Error(`Target path exists and is not a directory: "${resolvedTarget}"`);
+    }
+    const existingEntries = readdirSync(resolvedTarget);
+    if (existingEntries.length > 0) {
+      const destManifest = join(resolvedTarget, 'plugin.json');
+      try {
+        const verified = validatePluginManifest(destManifest);
+        if (verified.manifest.name !== PLUGIN_ID) {
+          throw new Error(`unexpected plugin name ${verified.manifest.name}`);
+        }
+      } catch (err) {
+        throw new Error(
+          `Refusing to overwrite existing non-empty directory without matching ${PLUGIN_ID} plugin.json ("${resolvedTarget}"): ${err?.message || err}`,
+        );
+      }
+    }
+  }
+  return resolvedTarget;
+}
+
+function validateSourceTree(srcPath, relLabel) {
+  const st = lstatSync(srcPath);
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing symlink in source payload: "${relLabel}"`);
+  }
+  if (st.isDirectory()) {
+    for (const name of readdirSync(srcPath)) {
+      const childPath = join(srcPath, name);
+      const childLabel = `${relLabel}/${name}`;
+      const childStat = lstatSync(childPath);
+      if (childStat.isSymbolicLink()) {
+        throw new Error(`Refusing symlink in source payload: "${childLabel}"`);
+      }
+      if (hasForbiddenSuffix(name)) {
+        throw new Error(`Refusing non-runtime artifact inside source payload: "${childLabel}"`);
+      }
+      if (SKIPPED_NESTED_FILES.has(name)) {
+        continue;
+      }
+      if (FORBIDDEN_NESTED_DIRS.has(name)) {
+        throw new Error(`Refusing non-runtime entry inside source payload: "${childLabel}"`);
+      }
+      validateSourceTree(childPath, childLabel);
+    }
+    return;
+  }
+  if (!st.isFile()) {
+    throw new Error(`Refusing unsupported file type in source payload: "${relLabel}"`);
+  }
+  if (hasForbiddenSuffix(relLabel)) {
+    throw new Error(`Refusing non-runtime artifact inside source payload: "${relLabel}"`);
+  }
+}
+
+function copyEntryStrict(srcPath, destPath, relLabel) {
+  const srcStat = lstatSync(srcPath);
+  if (srcStat.isSymbolicLink()) {
+    throw new Error(`Refusing symlink during copy: "${relLabel}"`);
+  }
+  const destStat = lstatOrNull(destPath);
+  if (destStat && destStat.isSymbolicLink()) {
+    throw new Error(`Refusing to overwrite symlink at destination: "${destPath}"`);
+  }
+
+  if (srcStat.isDirectory()) {
+    mkdirSync(destPath, { recursive: true });
+    for (const name of readdirSync(srcPath)) {
+      const childSrc = join(srcPath, name);
+      const childStat = lstatSync(childSrc);
+      if (childStat.isSymbolicLink()) {
+        throw new Error(`Refusing symlink during copy: "${relLabel}/${name}"`);
+      }
+      if (hasForbiddenSuffix(name)) {
+        throw new Error(`Refusing non-runtime artifact during copy: "${relLabel}/${name}"`);
+      }
+      if (isSkippedOrExcludedFile(name)) continue;
+      copyEntryStrict(childSrc, join(destPath, name), `${relLabel}/${name}`);
+    }
+    return;
+  }
+
+  if (!srcStat.isFile()) {
+    throw new Error(`Refusing non-regular file during copy: "${relLabel}"`);
+  }
+  mkdirSync(dirname(destPath), { recursive: true });
+  copyFileSync(srcPath, destPath);
+}
+
+function verifyInstalledPayload(targetRoot) {
+  const verified = validatePluginManifest(join(targetRoot, 'plugin.json'));
+  const requiredOutputs = [
+    join(targetRoot, 'mcp_config.json'),
+    join(targetRoot, 'package.json'),
+    join(targetRoot, 'src', 'mcp-server.mjs'),
+    join(targetRoot, 'assets', 'logo.svg'),
+  ];
+  for (const requiredOut of requiredOutputs) {
+    const st = lstatOrNull(requiredOut);
+    if (!st || st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`Post-install verification failed: missing regular file "${requiredOut}"`);
+    }
+  }
+  return verified;
+}
+
+export function installPlugin({
+  repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..'),
+  targetDir = getDefaultTargetDir(),
+  envCheckOpts = {},
+} = {}) {
+  const envCheck = checkNodeEnvironment(envCheckOpts);
+  if (!envCheck.ok) {
+    throw new Error(`Environment check failed:\n- ${envCheck.errors.join('\n- ')}`);
+  }
+
+  const resolvedRepo = resolve(repoRoot);
+  const resolvedTarget = assertSafeTargetDir(targetDir, resolvedRepo);
+
+  validatePluginManifest(join(resolvedRepo, 'plugin.json'));
+
+  const mcpCfgPath = join(resolvedRepo, 'mcp_config.json');
+  const mcpCfgStat = lstatOrNull(mcpCfgPath);
+  if (!mcpCfgStat || mcpCfgStat.isSymbolicLink() || !mcpCfgStat.isFile()) {
+    throw new Error(`Missing or invalid regular file mcp_config.json at "${mcpCfgPath}"`);
+  }
+  const mcpCfg = JSON.parse(readFileSync(mcpCfgPath, 'utf8'));
+  if (!mcpCfg || typeof mcpCfg !== 'object' || Array.isArray(mcpCfg) || !mcpCfg.mcpServers) {
+    throw new Error('mcp_config.json must be a JSON object with "mcpServers".');
+  }
+
+  const entriesToCopy = [];
+  for (const entry of REQUIRED_RUNTIME_ENTRIES) {
+    const src = join(resolvedRepo, entry);
+    const st = lstatOrNull(src);
+    if (!st) {
+      throw new Error(`Missing required runtime entry in repository: "${entry}"`);
+    }
+    validateSourceTree(src, entry);
+    entriesToCopy.push({ entry, src, isDir: st.isDirectory() });
+  }
+  for (const entry of OPTIONAL_RUNTIME_ENTRIES) {
+    const src = join(resolvedRepo, entry);
+    const st = lstatOrNull(src);
+    if (!st) continue;
+    validateSourceTree(src, entry);
+    entriesToCopy.push({ entry, src, isDir: st.isDirectory() });
+  }
+
+  const parentDir = dirname(resolvedTarget);
+  mkdirSync(parentDir, { recursive: true });
+  const stagingDir = mkdtempSync(join(parentDir, `.tmp-install-${process.pid}-`));
+  let backupDir = null;
+
+  try {
+    for (const { entry, src } of entriesToCopy) {
+      copyEntryStrict(src, join(stagingDir, entry), entry);
+    }
+
+    // Verify staged payload completely before replacing any existing install.
+    verifyInstalledPayload(stagingDir);
+
+    const existing = lstatOrNull(resolvedTarget);
+    if (existing) {
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new Error(`Refusing unsafe target path during swap: "${resolvedTarget}"`);
+      }
+      backupDir = join(
+        parentDir,
+        `.tmp-backup-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      );
+      renameSync(resolvedTarget, backupDir);
+    }
+
+    try {
+      renameSync(stagingDir, resolvedTarget);
+    } catch (swapErr) {
+      if (backupDir && lstatOrNull(backupDir) && !lstatOrNull(resolvedTarget)) {
+        try {
+          renameSync(backupDir, resolvedTarget);
+        } catch {}
+      }
+      throw swapErr;
+    }
+
+    if (backupDir && lstatOrNull(backupDir)) {
+      rmSync(backupDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (lstatOrNull(stagingDir)) {
+      rmSync(stagingDir, { recursive: true, force: true });
+    }
+  }
+
+  const verified = verifyInstalledPayload(resolvedTarget);
+
+  return {
+    targetDir: resolvedTarget,
+    manifest: verified.manifest,
+    manifestBytes: verified.size,
+    copiedEntries: entriesToCopy.map(item => item.entry),
+  };
+}
+
+function parseCliArgs(argv) {
+  let targetDir = getDefaultTargetDir();
+  let help = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') {
+      help = true;
+    } else if (arg === '--target-dir') {
+      const val = argv[i + 1];
+      if (!val || val.startsWith('-')) {
+        throw new Error('Option --target-dir requires a directory path.');
+      }
+      targetDir = val;
+      i += 1;
+    } else if (arg.startsWith('--target-dir=')) {
+      const val = arg.slice('--target-dir='.length);
+      if (!val) {
+        throw new Error('Option --target-dir requires a directory path.');
+      }
+      targetDir = val;
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+  return { targetDir, help };
+}
+
+function printHelp() {
+  console.log([
+    `Install ${PLUGIN_ID} into an Antigravity plugins directory.`,
+    '',
+    'Usage:',
+    '  node scripts/install.mjs [--target-dir <dir>]',
+    '',
+    'Options:',
+    `  --target-dir <dir>  Custom installation directory (default: ${getDefaultTargetDir()})`,
+    '  -h, --help          Show this help message',
+  ].join('\n'));
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
+  }
+}
+
+if (isMainModule()) {
+  try {
+    const { targetDir, help } = parseCliArgs(process.argv.slice(2));
+    if (help) {
+      printHelp();
+      process.exit(0);
+    }
+    const result = installPlugin({ targetDir });
+    console.log(`Installed ${result.manifest.name}@${result.manifest.version}`);
+    console.log(`Target path: ${result.targetDir}`);
+    console.log(`Copied runtime entries: ${result.copiedEntries.join(', ')}`);
+    console.log(`Verified plugin.json (${result.manifestBytes} bytes).`);
+    console.log('');
+    console.log('Next steps:');
+    console.log('1. Restart Antigravity so the MCP plugin is loaded.');
+    console.log('2. Use transcript_search, transcript_read_steps, or transcript_timeline.');
+  } catch (err) {
+    console.error(`Install failed: ${err?.message || err}`);
+    process.exit(1);
+  }
+}
