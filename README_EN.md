@@ -8,12 +8,14 @@ A zero-dependency, strictly read-only local MCP plugin for Antigravity powered b
 
 ## Key Features
 
-### 1. Strictly Read-Only Incremental Byte-Offset SQLite FTS5 Indexer (Schema v4)
+### 1. Strictly Read-Only Incremental Byte-Offset SQLite FTS5 Indexer (Schema v5 + Auto LRU GC)
 
 - **Strictly Read-Only Source Access**: Opens Antigravity transcript logs read-only via `openSync(source.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` (on POSIX, rejecting symlinks at `open` and preventing named-pipe/FIFO blocking) + `fstatSync` `dev`/`ino` verification and streams in bounded 256 KiB chunks — never writes, modifies, truncates, or locks any file inside `brain/`.
 - **Primary + Fallback Source Handling**: Reads `transcript_full.jsonl` when present, falls back to `transcript.jsonl` if absent, and automatically rebuilds the cache when switching from `transcript.jsonl` to `transcript_full.jsonl`.
-- **Incremental Append & Partial-Write Safety**: Persists `byte_offset`, `source_dev`, `source_ino`, `source_mtime_ns`, `prefix_sha256`, `file_size`, and `schema_version` (`'4'`) in `<dataDir>/cache/<conversation_id>.sqlite`. Subsequent calls parse only newly appended bytes while stopping before any incomplete trailing JSONL line during in-flight writes.
-- **Automatic Self-Healing Rebuild**: Detects log truncation/shrink (`fileSize < savedByteOffset`), content fingerprint/inode changes (`prefix_sha256`, `source_dev`, `source_ino`), same-size `mtimeNs` changes, source file switches, schema upgrades (e.g. v2/v3 -> v4), or genuine SQLite corruption and rebuilds cleanly (never deleting caches on transient `SQLITE_BUSY` or permission errors).
+- **Incremental Append & Partial-Write Safety**: Persists `byte_offset`, `source_dev`, `source_ino`, `source_mtime_ns`, `prefix_sha256`, `file_size`, and `schema_version` (`'5'`) in `<dataDir>/cache/<conversation_id>.sqlite`. Subsequent calls parse only newly appended bytes while stopping before any incomplete trailing JSONL line during in-flight writes.
+- **Contentless FTS5 Storage, Compact Rebuild & Adaptive Query Plan**: Schema v5 adopts contentless FTS5 (`content='', contentless_delete=1`) and stores `NULL` in `steps.fts_text` whenever it matches `raw_text` (read via `COALESCE(s.fts_text, s.raw_text)`, plus `VACUUM;` and `PRAGMA wal_checkpoint(TRUNCATE)` once a full or deferred `vacuum_pending` rebuild completes); broad searches force `steps_fts CROSS JOIN steps s` to avoid `idx_steps_noise_step` index-order inversion, while narrow `after_step`/`before_step` ranges (`<= 1000` steps) retain PK range lookup.
+- **Ownership-Verified Safe LRU Cache GC (`src/cache-gc.mjs`)**: Warm cache hits refresh only the cache `.sqlite` mtime (`utimesSync` throttled to 60s, never source files); post-write and post-cross-session pruning check total `mtimeNs` byte/file caps (`256 MiB` / `100` DB defaults) via a stat-only fast path before verifying ownership lazily (`steps`/`meta` column schemas, `cjk_bigrams` FTS5 definition, valid `schema_version`/`source_file`/`plugin_id`). Eviction switches to `PRAGMA locking_mode=EXCLUSIVE` + `PRAGMA journal_mode=DELETE` and `BEGIN EXCLUSIVE` so active WAL readers or writers trigger `SQLITE_BUSY` and abort eviction cleanly (unlinking `.sqlite` under lock on POSIX or immediately after close on Windows with `dev`/`ino` sidecar checks down to `85%`, ignoring foreign/busy `.sqlite` files and symlinks; configurable via `AGY_TRANSCRIPT_CACHE_MAX_MB` and `AGY_TRANSCRIPT_CACHE_MAX_FILES`, `0` disables).
+- **Automatic Self-Healing Rebuild**: Detects log truncation/shrink (`fileSize < savedByteOffset`), content fingerprint/inode changes (`prefix_sha256`, `source_dev`, `source_ino`), same-size `mtimeNs` changes, source file switches, schema upgrades (e.g. v2/v3/v4 -> v5), or genuine SQLite corruption and rebuilds cleanly (never deleting caches on transient `SQLITE_BUSY` or permission errors).
 
 ### 2. Bilingual Search, Explicit `OR`, Synonym Expansion & ReDoS-Safe Regex
 
@@ -23,7 +25,7 @@ A zero-dependency, strictly read-only local MCP plugin for Antigravity powered b
 - **3-Stage Zero-Hit Fallback Pipeline (`expand: true` default)**:
   - **Stage 1 (`exact`)**: Runs the exact multi-branch FTS5 query.
   - **Stage 2 (`expanded`)**: Triggered only when Stage 1 yields 0 hits; expands `>= 2`-char CJK and non-CJK terms using 116 curated bidirectional CJK↔EN engineering/DevOps/MCP/Antigravity clusters (`src/synonyms.mjs`, up to 4 synonyms/term and 24 FTS5 clauses total) and post-filters `>= 3`-char CJK groups to prevent bigram collisions (returns `match_mode: "expanded"` and `expanded_terms`).
-  - **Stage 3 (`relaxed`)**: Triggered only when both Stage 1 and Stage 2 yield 0 hits; relaxes single-branch multi-unit `AND` queries into up to 8 single-unit `OR` branches (reports `match_mode: "relaxed"` on hits, or `match_mode: "exact"` when all stages return 0 hits).
+  - **Stage 3 (`relaxed`)**: Triggered only when both Stage 1 and Stage 2 yield 0 hits; flattens multi-unit single-branch or multi-branch queries, removes common stopwords (`the`/`of`/`的`/`在`/`和`, etc.) when non-stopwords remain, and queries up to 8 deduplicated unit `OR` branches (reports `match_mode: "relaxed"` on hits, or `match_mode: "exact"` when all stages return 0 hits).
 - **Two-Layer ReDoS-Safe Regex Search (`mode: "regex"`)**: Layer 1 (`compileSafeRegex`) statically rejects non-string/empty/`> 200`-char/NUL patterns, backreferences, lookarounds, nested quantifiers and quantified alternations with outer repetition `max > 1`, adjacent variable-length quantifiers without an intervening mandatory fixed-length (`min === max >= 1`) atom, `> 8` variable-length quantifiers, `> 4` unbounded quantifiers, and oversized `{n,m}` repetitions (`> 50/100`), throwing coded `INVALID_REGEX`. Layer 2 offloads regex batch evaluation (`25` rows/batch) to an isolated `node:worker_threads` worker (`src/regex-worker.mjs`) started early alongside I/O and waited via `SharedArrayBuffer`/`Atomics.wait()` against `250 ms` (single-session) / `600 ms` (cross-session) warm budgets (`750 ms` / `1000 ms` on the first cold worker isolate in a process): `worker.terminate()` hard-preempts backtracking inside the worker (`partial: true`) so regex backtracking cannot freeze the stdio MCP event loop, while preceding/interleaved synchronous SQLite operations and progressive sync checkpoints apply cooperative deadline checks (`busy_timeout` clamped down to `0 ms`, reserving ~50 ms for checkpoint commit).
 - **Three Ranking Modes (`sort`)**:
   - `hybrid` (default): Combines normalized BM25 relevance (60%), step recency (32%), and role boost (`+0.12` for `USER_INPUT` / `PLANNER_RESPONSE`, `+0.08` for `ERROR_MESSAGE`), plus multi-branch and cross-session recency weights.
@@ -32,9 +34,9 @@ A zero-dependency, strictly read-only local MCP plugin for Antigravity powered b
 
 ### 3. XML Boilerplate Stripping, `is_noise` Filtering & Hard 4096-Byte Cap
 
-- **High-Signal Preservation & Denoised Indexing**: Schema v4 stores both exact `raw_text` (`USER_INPUT` retains raw text up to 16,000 chars without stripping XML tags, used by `transcript_read_steps` and `LENGTH(raw_text) AS chars`) and `fts_text` (cleaned up to 16,000 chars for `steps_fts`, FTS checks, non-system regex scans, and snippets). Linearly strips `<ADDITIONAL_METADATA>`, `<USER_SETTINGS>`, and `<CONTEXT_SUMMARY>` blocks outside `<USER_REQUEST>` and unwraps `<USER_REQUEST>` tags (preserving literal tags pasted inside prompts) before the 16,000-char `fts_text` cap, while marking `SYSTEM_MESSAGE`, `CHECKPOINT`, and anchored harness rehydration dumps with `is_noise = 1` (suppressed by default unless `include_system: true` or `role: "system"`).
+- **High-Signal Preservation & Denoised Indexing**: Schema v5 retains exact `raw_text` (`USER_INPUT` up to 16,000 chars without stripping XML tags, used by `transcript_read_steps` and `LENGTH(raw_text) AS chars`) and stores cleaned `fts_text` (up to 16,000 chars, or `NULL` when identical to `raw_text` and `''` when boilerplate-only) for `steps_fts`, FTS checks, non-system regex scans, and snippets. Linearly strips `<ADDITIONAL_METADATA>`, `<USER_SETTINGS>`, `<USER_SETTINGS_CHANGE>`, `<CONTEXT_SUMMARY>`, and trailing harness-injected `The following is a <SYSTEM_MESSAGE> not actually sent by the user. ... <SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` blocks outside `<USER_REQUEST>` while preserving literal tags pasted inside user requests, and marks `SYSTEM_MESSAGE`, `CHECKPOINT`, and anchored rehydration dumps with `is_noise = 1` (suppressed unless `include_system: true` or `role: "system"`).
 - **Progressive Disclosure (`chars` & `around_step`)**: Every search hit, timeline entry, and read step includes integer `chars` (`LENGTH(raw_text)`), and `transcript_read_steps` supports contextual `around_step`/`window` reading in addition to explicit step ranges.
-- **Hard Context Budget Enforcement**: All 4 tools (`transcript_list_sessions`, `transcript_search`, `transcript_read_steps`, `transcript_timeline`) share `fitPayloadToByteLimit(..., 4096)`, trimming texts, `files`, `workspaces`, and `expanded_terms` before slicing list items so `content[0].text` never exceeds `4096` UTF-8 bytes and always remains valid JSON.
+- **Exact Binary-Search Context Budget Enforcement**: All 4 tools (`transcript_list_sessions`, `transcript_search`, `transcript_read_steps`, `transcript_timeline`) share `fitPayloadToByteLimit(..., 4096)`, binary-searching text lengths for optimal 4KB byte utilization; for `sessions`, primary `workspaces` are preserved while slicing tail items rather than wiping all `workspaces` to `[]` (all outputs including errors strictly stay valid JSON `<= 4096` UTF-8 bytes).
 
 ---
 
@@ -44,7 +46,7 @@ Registered in `mcp_config.json` as a local stdio MCP server (`node ${PLUGIN_ROOT
 
 ### 1. `transcript_list_sessions`
 
-List recent local Antigravity sessions sorted by modification time (`mtimeNs DESC`), with cleaned `first_prompt` previews, approximate step counts, and extracted `workspaces` hints. Streams up to `500` root entries via `opendirSync()` and reads metadata from at most `80` candidate transcripts within a `500 ms` cooperative deadline, reading only head 64 KiB + tail 16 KiB per file via `openTranscriptReadOnly`.
+List recent local Antigravity sessions sorted by modification time (`mtimeNs DESC`), with cleaned `first_prompt` previews, approximate step counts, and extracted `workspaces` hints (filtering out internal skill/plugin/cache paths and deprioritizing bare home directories). Streams up to `500` root entries via `opendirSync()` and reads metadata from at most `120` candidate transcripts within a `500 ms` cooperative deadline (head 64 KiB + tail 16 KiB plus a bounded `<= 2 MiB` middle scan for large `SYSTEM_MESSAGE`-headed sessions lacking `USER_INPUT` in head/tail, failing open on cap/deadline), hiding confirmed promptless internal `SYSTEM_MESSAGE` subagent/swarm sessions by default.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -52,6 +54,7 @@ List recent local Antigravity sessions sorted by modification time (`mtimeNs DES
 | `query` | `string` | No | — | Case-insensitive substring filter (`conversation_id`, `first_prompt`, or `workspaces`) |
 | `workspace` | `string` | No | — | Case-insensitive substring filter matching `workspaces` |
 | `include_empty` | `boolean` | No | `false` | Include sessions with `approx_steps === 0` and empty `first_prompt` |
+| `include_subagents` | `boolean` | No | `false` | Include promptless internal subagent/swarm sessions starting with `SYSTEM_MESSAGE` (tagged `is_subagent: true`) |
 
 ### 2. `transcript_search`
 
@@ -122,6 +125,8 @@ Inspect recent denoised conversation entries (user messages, referenced files, o
 - `AGY_TRANSCRIPT_SEARCH_BRAIN_DIR`: explicit override for the `brain/` root directory.
 - `AGY_TRANSCRIPT_SEARCH_DATA_DIR` (or `PLUGIN_DATA`): explicit override for the plugin data directory (`cache/` lives inside it).
 - `ANTIGRAVITY_APP_DATA_DIR`: overrides the base Antigravity app data directory (default `~/.gemini/antigravity`).
+- `AGY_TRANSCRIPT_CACHE_MAX_MB`: overrides the LRU cache disk limit in MiB (default `256`; `0` disables byte cap).
+- `AGY_TRANSCRIPT_CACHE_MAX_FILES`: overrides the LRU cache database count limit (default `100`; `0` disables file count cap).
 
 ### Security Commitments
 

@@ -10,9 +10,23 @@ const MAX_FD_CHUNK_BYTES = 262144;
 const PROMPT_XML_TAGS = [
   'ADDITIONAL_METADATA',
   'USER_SETTINGS',
+  'USER_SETTINGS_CHANGE',
   'CONTEXT_SUMMARY',
   'USER_REQUEST',
 ];
+
+const HARNESS_PREAMBLE_PREFIX = 'The following is a ';
+const HARNESS_PREAMBLE_SUFFIX = ' not actually sent by the user.';
+const HARNESS_USER_PREAMBLE = `${HARNESS_PREAMBLE_PREFIX}<SYSTEM_MESSAGE>${HARNESS_PREAMBLE_SUFFIX}`;
+const MAX_HARNESS_PREAMBLE_GAP = 512;
+
+function isHarnessSystemMessageMention(text, openStart, openEnd) {
+  if (text.startsWith(HARNESS_PREAMBLE_SUFFIX, openEnd)) {
+    return true;
+  }
+  const prefixStart = openStart - HARNESS_PREAMBLE_PREFIX.length;
+  return prefixStart >= 0 && text.slice(prefixStart, openStart) === HARNESS_PREAMBLE_PREFIX;
+}
 
 const INJECTED_SYSTEM_PREAMBLE = 'The following system message was injected';
 
@@ -273,7 +287,8 @@ export function extractReferencedFiles(rawObj) {
 
   const type = getStringField(rawObj.type);
   if (type === 'USER_INPUT' || type === 'PLANNER_RESPONSE') {
-    const text = getStringField(rawObj.content) || getStringField(rawObj.response) || getStringField(rawObj.text);
+    const rawText = getStringField(rawObj.content) || getStringField(rawObj.response) || getStringField(rawObj.text);
+    const text = type === 'USER_INPUT' ? cleanUserPromptText(rawText) : rawText;
     if (text) {
       extractPathsFromText(text, files);
     }
@@ -298,20 +313,28 @@ function findOpenTag(text, tagName, fromIndex) {
     const afterName = idx + needle.length;
     if (afterName >= text.length) return null;
     const nextCh = text[afterName];
+    let matchedEnd = -1;
     if (nextCh === '>') {
-      return { start: idx, end: afterName + 1 };
-    }
-    if (nextCh === ' ' || nextCh === '\t') {
+      matchedEnd = afterName + 1;
+    } else if (nextCh === ' ' || nextCh === '\t') {
       const limit = Math.min(text.length, afterName + 256);
       for (let i = afterName + 1; i < limit; i += 1) {
         const ch = text[i];
         if (ch === '>') {
-          return { start: idx, end: i + 1 };
+          matchedEnd = i + 1;
+          break;
         }
         if (ch === '<' || ch === '\n' || ch === '\r') {
           break;
         }
       }
+    }
+    if (matchedEnd !== -1) {
+      if (tagName === 'SYSTEM_MESSAGE' && isHarnessSystemMessageMention(text, idx, matchedEnd)) {
+        pos = matchedEnd;
+        continue;
+      }
+      return { start: idx, end: matchedEnd };
     }
     pos = afterName;
   }
@@ -354,6 +377,27 @@ function findLastCloseTag(text, tagName, fromIndex) {
   return null;
 }
 
+function findBalancedCloseTag(text, tagName, openEnd) {
+  let depth = 1;
+  let pos = openEnd;
+  let lastClose = null;
+  while (pos < text.length) {
+    const nextClose = findCloseTag(text, tagName, pos);
+    if (!nextClose) break;
+    const nextOpen = findOpenTag(text, tagName, pos);
+    if (nextOpen && nextOpen.start < nextClose.start) {
+      depth += 1;
+      pos = nextOpen.end;
+    } else {
+      depth -= 1;
+      lastClose = nextClose;
+      pos = nextClose.end;
+      if (depth === 0) return nextClose;
+    }
+  }
+  return lastClose ?? findLastCloseTag(text, tagName, openEnd);
+}
+
 function pushNonEmptyChunk(chunks, str, state) {
   if (!str) return;
   chunks.push(str);
@@ -363,9 +407,10 @@ function pushNonEmptyChunk(chunks, str, state) {
 }
 
 /**
- * Strip outer boilerplate Antigravity XML blocks from USER_INPUT text, unwrap
- * <USER_REQUEST> tags (preserving any literal XML tags pasted inside), and
- * normalize excessive blank lines while preserving readable breaks.
+ * Strip outer boilerplate Antigravity XML blocks (including harness-injected
+ * USER_SETTINGS_CHANGE and trailing <SYSTEM_MESSAGE> blocks) from USER_INPUT text,
+ * unwrap <USER_REQUEST> tags (preserving any literal XML tags pasted inside),
+ * and normalize excessive blank lines while preserving readable breaks.
  */
 export function cleanUserPromptText(text) {
   if (typeof text !== 'string' || !text) return '';
@@ -373,6 +418,8 @@ export function cleanUserPromptText(text) {
   const normalized = normalizeText(text);
   const disabled = Object.create(null);
   const cachedOpen = Object.create(null);
+  let preambleDisabled = false;
+  let cachedPreambleIdx = -1;
   const chunks = [];
   const state = { hasNonWhitespace: false };
   let cursor = 0;
@@ -398,11 +445,58 @@ export function cleanUserPromptText(text) {
       }
     }
 
+    if (!preambleDisabled && cachedPreambleIdx < cursor) {
+      cachedPreambleIdx = normalized.indexOf(HARNESS_USER_PREAMBLE, cursor);
+      if (cachedPreambleIdx === -1) {
+        preambleDisabled = true;
+      }
+    }
+
+    if (
+      !preambleDisabled
+      && cachedPreambleIdx !== -1
+      && (!earliestOpen || cachedPreambleIdx < earliestOpen.start)
+    ) {
+      const afterSentence = cachedPreambleIdx + HARNESS_USER_PREAMBLE.length;
+      const openSys = findOpenTag(normalized, 'SYSTEM_MESSAGE', afterSentence);
+      const gap = openSys ? normalized.slice(afterSentence, openSys.start) : '';
+      const hasValidGap = Boolean(
+        openSys
+        && gap.length <= MAX_HARNESS_PREAMBLE_GAP
+        && !gap.trimEnd().includes('\n')
+        && !gap.includes(HARNESS_USER_PREAMBLE)
+        && (!earliestOpen || openSys.start < earliestOpen.start),
+      );
+      const closeSys = hasValidGap
+        ? findBalancedCloseTag(normalized, 'SYSTEM_MESSAGE', openSys.end)
+        : null;
+
+      if (closeSys) {
+        const prefix = normalized.slice(cursor, cachedPreambleIdx);
+        pushNonEmptyChunk(chunks, prefix, state);
+        if (chunks.length > 0 && closeSys.end < normalized.length) {
+          const prevChunk = chunks[chunks.length - 1];
+          const prevCh = prevChunk[prevChunk.length - 1];
+          const nextCh = normalized[closeSys.end];
+          if (!/\s/.test(prevCh) && !/\s/.test(nextCh)) {
+            chunks.push(' ');
+          }
+        }
+        cursor = closeSys.end;
+        continue;
+      }
+
+      // Advance monotonically past this unpaired preamble without disabling checks for later valid blocks.
+      pushNonEmptyChunk(chunks, normalized.slice(cursor, afterSentence), state);
+      cursor = afterSentence;
+      continue;
+    }
+
     if (!earliestOpen) break;
 
     const prefix = normalized.slice(cursor, earliestOpen.start);
     const close = earliestTag === 'USER_REQUEST'
-      ? findLastCloseTag(normalized, earliestTag, earliestOpen.end)
+      ? findBalancedCloseTag(normalized, 'USER_REQUEST', earliestOpen.end)
       : findCloseTag(normalized, earliestTag, earliestOpen.end);
 
     if (!close) {

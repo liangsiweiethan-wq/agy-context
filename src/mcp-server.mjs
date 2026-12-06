@@ -6,7 +6,7 @@ import { executeToolCall, TOOL_DEFINITIONS } from './tools.mjs';
 
 export const SERVER_INFO = Object.freeze({
   name: 'agy-transcript-search',
-  version: '1.1.0',
+  version: '1.2.0',
 });
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([

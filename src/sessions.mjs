@@ -9,13 +9,16 @@ import {
 } from './paths.mjs';
 
 export const MAX_DISCOVERY_CANDIDATES = 500;
-export const MAX_SESSIONS_SCAN = 80;
+export const MAX_SESSIONS_SCAN = 120;
 export const SESSION_LIST_DEADLINE_MS = 500;
 
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 30;
 const HEAD_READ_BYTES = 65536;
 const TAIL_READ_BYTES = 16384;
+const MAX_MIDDLE_USER_SCAN_BYTES = 2 * 1024 * 1024;
+const MIDDLE_SCAN_CHUNK_BYTES = 65536;
+const MIDDLE_USER_MARKER = Buffer.from('"USER_INPUT"');
 const MAX_FIRST_PROMPT_CHARS = 240;
 const MAX_WORKSPACE_CHARS = 160;
 const MAX_WORKSPACES = 3;
@@ -68,6 +71,10 @@ const INTRA_PROJECT_DIRS = new Set([
   '.github',
   '.vscode',
   '.idea',
+  '.agents',
+  '.venv',
+  'venv',
+  '__pycache__',
   'node_modules',
   'vendor',
   'fixtures',
@@ -249,7 +256,15 @@ function parseOptions(options) {
     includeEmpty = opts.include_empty;
   }
 
-  return { limit, queryFilter, workspaceFilter, includeEmpty };
+  let includeSubagents = false;
+  if (opts.include_subagents !== undefined && opts.include_subagents !== null) {
+    if (typeof opts.include_subagents !== 'boolean') {
+      throw new TypeError('include_subagents must be a boolean');
+    }
+    includeSubagents = opts.include_subagents;
+  }
+
+  return { limit, queryFilter, workspaceFilter, includeEmpty, includeSubagents };
 }
 
 function readFdRange(fd, offset, length) {
@@ -306,13 +321,27 @@ function parseJsonlBufferLines(buf, stripBom = false) {
 
 function parseHeadAndTailRecords(fd, sizeBytes) {
   if (sizeBytes <= 0) {
-    return { headRecords: [], tailRecords: [], headBuf: Buffer.alloc(0) };
+    return {
+      headRecords: [],
+      tailRecords: [],
+      headBuf: Buffer.alloc(0),
+      middleScanStart: 0,
+      middleScanEnd: 0,
+      skipPartialMiddleStart: false,
+    };
   }
 
   if (sizeBytes <= HEAD_READ_BYTES) {
     const fullBuf = readFdRange(fd, 0, sizeBytes);
     const records = parseJsonlBufferLines(fullBuf, true);
-    return { headRecords: records, tailRecords: records, headBuf: fullBuf };
+    return {
+      headRecords: records,
+      tailRecords: records,
+      headBuf: fullBuf,
+      middleScanStart: sizeBytes,
+      middleScanEnd: sizeBytes,
+      skipPartialMiddleStart: false,
+    };
   }
 
   const headBuf = readFdRange(fd, 0, HEAD_READ_BYTES);
@@ -324,13 +353,27 @@ function parseHeadAndTailRecords(fd, sizeBytes) {
   const tailLen = sizeBytes - tailStart;
   const tailBuf = readFdRange(fd, tailStart, tailLen);
   let completeTailBuf = tailBuf;
+  let middleScanEnd = sizeBytes;
   if (tailStart > 0) {
     const firstTailNl = tailBuf.indexOf(0x0a);
     completeTailBuf = firstTailNl === -1 ? Buffer.alloc(0) : tailBuf.subarray(firstTailNl + 1);
+    middleScanEnd = firstTailNl === -1 ? sizeBytes : tailStart + firstTailNl + 1;
+  } else {
+    middleScanEnd = 0;
   }
   const tailRecords = parseJsonlBufferLines(completeTailBuf, tailStart === 0);
 
-  return { headRecords, tailRecords, headBuf };
+  const middleScanStart = lastHeadNl === -1 ? HEAD_READ_BYTES : lastHeadNl + 1;
+  const skipPartialMiddleStart = lastHeadNl === -1;
+
+  return {
+    headRecords,
+    tailRecords,
+    headBuf,
+    middleScanStart,
+    middleScanEnd,
+    skipPartialMiddleStart,
+  };
 }
 
 function hasNonEmptyJsonHead(headBuf) {
@@ -563,20 +606,20 @@ function parseTopLevelJsonPrefix(prefixStr) {
   return fields;
 }
 
-function extractPartialFirstLineMetadata(headBuf, mtimeNs) {
+function extractPartialFirstLineMetadata(headBuf, mtimeNs, tailRecords = []) {
   const prefixStr = sliceValidUtf8Prefix(headBuf);
   const fields = parseTopLevelJsonPrefix(prefixStr);
 
   if (
     !fields.type
     && (fields.source === 'USER'
-      || typeof fields.content === 'string' && /<(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS|CONTEXT_SUMMARY)\b/.test(fields.content))
+      || typeof fields.content === 'string' && /<(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY)\b/.test(fields.content))
   ) {
     fields.type = 'USER_INPUT';
   }
 
   const recordList = Object.keys(fields).length > 0 ? [fields] : [];
-  const meta = extractHeadMetadata(recordList, mtimeNs);
+  const meta = extractHeadMetadata(recordList, mtimeNs, tailRecords);
 
   const approxSteps = Number.isInteger(fields.step_index) && fields.step_index >= 0
     ? fields.step_index + 1
@@ -588,11 +631,30 @@ function extractPartialFirstLineMetadata(headBuf, mtimeNs) {
   };
 }
 
-function isInternalAntigravitySegments(lowerSegs) {
+const BARE_HOME_DIR_RE = /^(?:\/(?:users|home)\/[^/]+|[A-Za-z]:\/users\/[^/]+)$/i;
+
+function isBareHomeDir(normalized) {
+  return typeof normalized === 'string' && BARE_HOME_DIR_RE.test(normalized);
+}
+
+function isInternalAntigravitySegments(lowerSegs, { isExplicit = false, rootType = null } = {}) {
   if (lowerSegs.includes('.system_generated')) return true;
-  for (let i = 0; i + 2 < lowerSegs.length; i += 1) {
+  const isUserHomeRoot =
+    (rootType === 'posix' && lowerSegs.length >= 2 && (lowerSegs[0] === 'users' || lowerSegs[0] === 'home'))
+    || (rootType === 'windows' && lowerSegs.length >= 2 && lowerSegs[0] === 'users');
+
+  for (let i = 0; i < lowerSegs.length; i += 1) {
+    if (lowerSegs[i] === '.agents' && i + 1 < lowerSegs.length && lowerSegs[i + 1] === 'skills') {
+      if (i === 0 || (isUserHomeRoot && i === 2)) {
+        return true;
+      }
+    }
+    if (lowerSegs[i] !== '.gemini') continue;
+    if (i + 1 < lowerSegs.length && lowerSegs[i + 1] === 'cache') {
+      return true;
+    }
     if (
-      lowerSegs[i] === '.gemini'
+      i + 2 < lowerSegs.length
       && lowerSegs[i + 1] === 'antigravity'
       && (lowerSegs[i + 2] === 'brain'
         || lowerSegs[i + 2] === 'builtin'
@@ -600,6 +662,17 @@ function isInternalAntigravitySegments(lowerSegs) {
         || lowerSegs[i + 2] === 'scratch')
     ) {
       return true;
+    }
+    if (i + 2 < lowerSegs.length && lowerSegs[i + 1] === 'config') {
+      if (lowerSegs[i + 2] === 'skills') {
+        return true;
+      }
+      if (lowerSegs[i + 2] === 'plugins' && i + 4 < lowerSegs.length && lowerSegs[i + 4] === 'skills') {
+        return true;
+      }
+      if (!isExplicit && (lowerSegs[i + 2] === 'plugins' || lowerSegs[i + 2] === 'rules')) {
+        return true;
+      }
     }
   }
   return false;
@@ -667,6 +740,10 @@ function normalizeWorkspaceCandidate(rawValue, { isExplicit = false, treatAsFile
     rootPrefix = '/';
     rest = cleaned.slice(1);
   } else if (isExplicit && cleaned.length <= MAX_WORKSPACE_CHARS && !/[:*?"|]/.test(cleaned)) {
+    const relSegs = cleaned.split(/[\\/]+/).filter((seg) => seg.length > 0 && seg !== '.');
+    if (isInternalAntigravitySegments(relSegs.map((s) => s.toLowerCase()), { isExplicit })) {
+      return null;
+    }
     return clipSingleLine(cleaned, MAX_WORKSPACE_CHARS);
   } else {
     return null;
@@ -677,7 +754,7 @@ function normalizeWorkspaceCandidate(rawValue, { isExplicit = false, treatAsFile
   if (rootType !== 'unc' && segments.length === 0) return null;
 
   const lowerSegs = segments.map((s) => s.toLowerCase());
-  if (isInternalAntigravitySegments(lowerSegs)) return null;
+  if (isInternalAntigravitySegments(lowerSegs, { isExplicit, rootType })) return null;
 
   if (segments.length > 0 && (treatAsFile || (!isExplicit && looksLikeFileName(segments[segments.length - 1])))) {
     segments.pop();
@@ -777,30 +854,128 @@ function extractProsePaths(text, targetSet) {
   }
 }
 
-function extractMetadataHeaderWorkspaces(rawText, explicitSet) {
-  if (typeof rawText !== 'string' || !rawText) return;
-  const lines = rawText.replace(/\r\n/g, '\n').split('\n');
-  let inActiveList = false;
-  let ignoredTag = null;
+const IGNORED_HEADER_XML_TAGS = [
+  'USER_SETTINGS_CHANGE',
+  'USER_SETTINGS',
+  'CONTEXT_SUMMARY',
+  'SYSTEM_MESSAGE',
+];
+const HARNESS_PREAMBLE_PREFIX = 'The following is a ';
+const HARNESS_PREAMBLE_SUFFIX = ' not actually sent by the user.';
 
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (ignoredTag) {
-      if (trimmed.includes(`</${ignoredTag}>`)) {
-        ignoredTag = null;
+function isHarnessSystemMessageMention(text, openStart, openEnd) {
+  if (text.startsWith(HARNESS_PREAMBLE_SUFFIX, openEnd)) {
+    return true;
+  }
+  const prefixStart = openStart - HARNESS_PREAMBLE_PREFIX.length;
+  return prefixStart >= 0 && text.slice(prefixStart, openStart) === HARNESS_PREAMBLE_PREFIX;
+}
+
+function matchXmlOpenTagAt(text, pos, tagNames) {
+  for (const tag of tagNames) {
+    const needle = `<${tag}`;
+    if (!text.startsWith(needle, pos)) continue;
+    const afterName = pos + needle.length;
+    if (afterName >= text.length) continue;
+    const nextCh = text[afterName];
+    let matchedEnd = -1;
+    if (nextCh === '>') {
+      matchedEnd = afterName + 1;
+    } else if (nextCh === ' ' || nextCh === '\t') {
+      const limit = Math.min(text.length, afterName + 256);
+      for (let i = afterName + 1; i < limit; i += 1) {
+        const ch = text[i];
+        if (ch === '>') {
+          matchedEnd = i + 1;
+          break;
+        }
+        if (ch === '<' || ch === '\n' || ch === '\r') {
+          break;
+        }
+      }
+    }
+    if (matchedEnd !== -1) {
+      if (tag === 'SYSTEM_MESSAGE' && isHarnessSystemMessageMention(text, pos, matchedEnd)) {
+        continue;
+      }
+      return { tag, start: pos, end: matchedEnd };
+    }
+  }
+  return null;
+}
+
+function matchXmlCloseTagAt(text, pos, tagName) {
+  const needle = `</${tagName}`;
+  if (!text.startsWith(needle, pos)) return null;
+  const afterName = pos + needle.length;
+  let i = afterName;
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t') && i - afterName < 32) {
+    i += 1;
+  }
+  return i < text.length && text[i] === '>' ? { start: pos, end: i + 1 } : null;
+}
+
+function stripBalancedXmlTags(text, tagNames) {
+  const out = [];
+  let cursor = 0;
+  let activeTag = null;
+  let depth = 0;
+
+  while (cursor < text.length) {
+    const ltIdx = text.indexOf('<', cursor);
+    if (ltIdx === -1) {
+      if (activeTag === null) {
+        out.push(text.slice(cursor));
+      }
+      break;
+    }
+
+    if (activeTag === null) {
+      const openMatch = matchXmlOpenTagAt(text, ltIdx, tagNames);
+      if (openMatch) {
+        out.push(text.slice(cursor, ltIdx));
+        activeTag = openMatch.tag;
+        depth = 1;
+        cursor = openMatch.end;
+        continue;
+      }
+      out.push(text.slice(cursor, ltIdx + 1));
+      cursor = ltIdx + 1;
+      continue;
+    }
+
+    const closeMatch = matchXmlCloseTagAt(text, ltIdx, activeTag);
+    if (closeMatch) {
+      depth -= 1;
+      cursor = closeMatch.end;
+      if (depth === 0) {
+        out.push('\n');
+        activeTag = null;
       }
       continue;
     }
-    if (trimmed.startsWith('<USER_SETTINGS') && !trimmed.includes('</USER_SETTINGS>')) {
-      ignoredTag = 'USER_SETTINGS';
-      inActiveList = false;
+
+    const nestedOpen = matchXmlOpenTagAt(text, ltIdx, [activeTag]);
+    if (nestedOpen) {
+      depth += 1;
+      cursor = nestedOpen.end;
       continue;
     }
-    if (trimmed.startsWith('<CONTEXT_SUMMARY') && !trimmed.includes('</CONTEXT_SUMMARY>')) {
-      ignoredTag = 'CONTEXT_SUMMARY';
-      inActiveList = false;
-      continue;
-    }
+
+    cursor = ltIdx + 1;
+  }
+
+  return out.join('');
+}
+
+function extractMetadataHeaderWorkspaces(rawText, explicitSet) {
+  if (typeof rawText !== 'string' || !rawText) return;
+  const cleanedText = stripBalancedXmlTags(rawText.replace(/\r\n/g, '\n'), IGNORED_HEADER_XML_TAGS);
+  const lines = cleanedText.split('\n');
+  let inActiveList = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('<')) {
       inActiveList = false;
       continue;
@@ -924,9 +1099,10 @@ function collectToolCallWorkspaces(toolCalls, explicitSet, inferredSet) {
   }
 }
 
-function extractHeadMetadata(headRecords, mtimeNs) {
+function extractHeadMetadata(headRecords, mtimeNs, tailRecords = []) {
   let startedAt = '';
   let firstPrompt = '';
+  let hasUserInput = false;
   const explicitWorkspaces = new Set();
   const inferredWorkspaces = new Set();
 
@@ -951,6 +1127,7 @@ function extractHeadMetadata(headRecords, mtimeNs) {
 
     const type = typeof obj.type === 'string' ? obj.type.trim() : '';
     if (type === 'USER_INPUT') {
+      hasUserInput = true;
       const rawPrompt =
         (typeof obj.content === 'string' && obj.content.length > 0 ? obj.content : '')
         || (typeof obj.text === 'string' && obj.text.length > 0 ? obj.text : '')
@@ -977,26 +1154,191 @@ function extractHeadMetadata(headRecords, mtimeNs) {
     }
   }
 
+  // If USER_INPUT fell outside the 64 KiB head window (e.g. long initial SYSTEM_MESSAGE), scan tailRecords.
+  if ((!hasUserInput || !firstPrompt) && Array.isArray(tailRecords) && tailRecords.length > 0) {
+    for (const obj of tailRecords) {
+      if (!obj || typeof obj !== 'object') continue;
+      const type = typeof obj.type === 'string' ? obj.type.trim() : '';
+      if (type !== 'USER_INPUT') continue;
+      hasUserInput = true;
+      if (!firstPrompt) {
+        const rawPrompt =
+          (typeof obj.content === 'string' && obj.content.length > 0 ? obj.content : '')
+          || (typeof obj.text === 'string' && obj.text.length > 0 ? obj.text : '')
+          || (typeof obj.message === 'string' && obj.message.length > 0 ? obj.message : '');
+        if (rawPrompt) {
+          extractMetadataHeaderWorkspaces(rawPrompt, explicitWorkspaces);
+          const cleaned = cleanUserPromptText(rawPrompt);
+          if (cleaned) {
+            firstPrompt = clipSingleLine(cleaned, MAX_FIRST_PROMPT_CHARS);
+          }
+        }
+      }
+      if (firstPrompt) break;
+    }
+  }
+
   if (!startedAt) {
     startedAt = mtimeNsToIso(mtimeNs);
   }
 
-  const mergedWorkspaces = new Set();
-  for (const w of explicitWorkspaces) {
-    mergedWorkspaces.add(w);
-    if (mergedWorkspaces.size >= MAX_WORKSPACES) break;
-  }
-  if (mergedWorkspaces.size < MAX_WORKSPACES) {
-    for (const w of inferredWorkspaces) {
-      mergedWorkspaces.add(w);
-      if (mergedWorkspaces.size >= MAX_WORKSPACES) break;
+  const firstHeadType = headRecords.length > 0 && typeof headRecords[0]?.type === 'string'
+    ? headRecords[0].type.trim()
+    : '';
+  const isSubagent = !hasUserInput && !firstPrompt && firstHeadType === 'SYSTEM_MESSAGE';
+
+  const combinedCandidates = [...explicitWorkspaces];
+  for (const w of inferredWorkspaces) {
+    if (!explicitWorkspaces.has(w)) {
+      combinedCandidates.push(w);
     }
   }
+  const hasNonBareHome = combinedCandidates.some((w) => !isBareHomeDir(w));
+  const filteredCandidates = hasNonBareHome
+    ? combinedCandidates.filter((w) => !isBareHomeDir(w))
+    : combinedCandidates;
+
+  const mergedWorkspaces = filteredCandidates.slice(0, MAX_WORKSPACES);
 
   return {
     startedAt,
     firstPrompt,
-    workspaces: Array.from(mergedWorkspaces),
+    workspaces: mergedWorkspaces,
+    isSubagent,
+    hasUserInput,
+    firstHeadType,
+  };
+}
+
+function parseMiddleLineForUserInput(lineBuf, isComplete = true) {
+  if (!lineBuf || lineBuf.length === 0) {
+    return { kind: 'other', record: null };
+  }
+  if (isComplete && lineBuf.length <= HEAD_READ_BYTES) {
+    if (!lineBuf.includes(MIDDLE_USER_MARKER)) {
+      return { kind: 'other', record: null };
+    }
+    const trimmed = lineBuf.toString('utf8').replace(/^\uFEFF/, '').trim();
+    if (!trimmed) {
+      return { kind: 'other', record: null };
+    }
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (isPlainObject(parsed) && typeof parsed.type === 'string') {
+        const type = parsed.type.trim();
+        if (type === 'USER_INPUT') {
+          return { kind: 'user', record: parsed };
+        }
+        if (type.length > 0) {
+          return { kind: 'other', record: null };
+        }
+      }
+    } catch {
+      return { kind: 'unknown', record: null };
+    }
+    return { kind: 'unknown', record: null };
+  }
+  const prefixFields = parseTopLevelJsonPrefix(sliceValidUtf8Prefix(lineBuf.subarray(0, HEAD_READ_BYTES)));
+  if (isPlainObject(prefixFields) && typeof prefixFields.type === 'string') {
+    const type = prefixFields.type.trim();
+    if (type === 'USER_INPUT') {
+      return { kind: 'user', record: prefixFields };
+    }
+    if (type.length > 0) {
+      return { kind: 'other', record: null };
+    }
+  }
+  return { kind: 'unknown', record: null };
+}
+
+/**
+ * Bounded middle-slice scan for large SYSTEM_MESSAGE-headed sessions whose USER_INPUT
+ * may lie between the 64 KiB head and 16 KiB tail windows. Fails open if the byte cap,
+ * deadline, or an unclassified >64 KiB line prevents proving the middle slice is non-user.
+ */
+function scanMiddleForUserInput(fd, startOffset, endOffset, skipPartialFirst, deadlineAt) {
+  if (endOffset <= startOffset) {
+    return { found: false, exhaustive: true, record: null };
+  }
+
+  let offset = startOffset;
+  let bytesScanned = 0;
+  let carry = Buffer.alloc(0);
+  let skipFirst = skipPartialFirst;
+  let skippingLongLine = false;
+  let hadUnclassifiedLine = false;
+
+  while (offset < endOffset) {
+    if (bytesScanned >= MAX_MIDDLE_USER_SCAN_BYTES) {
+      return { found: false, exhaustive: false, record: null };
+    }
+    if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
+      return { found: false, exhaustive: false, record: null };
+    }
+
+    const toRead = Math.min(MIDDLE_SCAN_CHUNK_BYTES, endOffset - offset);
+    const chunk = readFdRange(fd, offset, toRead);
+    if (chunk.length === 0) break;
+    offset += chunk.length;
+    bytesScanned += chunk.length;
+
+    let pos = 0;
+    while (pos < chunk.length) {
+      const nlIdx = chunk.indexOf(0x0a, pos);
+      if (nlIdx === -1) {
+        if (!skipFirst && !skippingLongLine) {
+          const tailSlice = chunk.subarray(pos);
+          carry = carry.length > 0 ? Buffer.concat([carry, tailSlice]) : Buffer.from(tailSlice);
+          if (carry.length >= HEAD_READ_BYTES) {
+            const inspected = parseMiddleLineForUserInput(carry, false);
+            if (inspected.kind === 'user') {
+              return { found: true, exhaustive: false, record: inspected.record };
+            }
+            if (inspected.kind === 'unknown') {
+              hadUnclassifiedLine = true;
+            }
+            carry = Buffer.alloc(0);
+            skippingLongLine = true;
+          }
+        }
+        break;
+      }
+
+      if (skipFirst) {
+        skipFirst = false;
+      } else if (skippingLongLine) {
+        skippingLongLine = false;
+      } else {
+        const linePart = chunk.subarray(pos, nlIdx);
+        const fullLine = carry.length > 0 ? Buffer.concat([carry, linePart]) : linePart;
+        carry = Buffer.alloc(0);
+        const inspected = parseMiddleLineForUserInput(fullLine, true);
+        if (inspected.kind === 'user') {
+          return { found: true, exhaustive: false, record: inspected.record };
+        }
+        if (inspected.kind === 'unknown') {
+          hadUnclassifiedLine = true;
+        }
+      }
+
+      pos = nlIdx + 1;
+    }
+  }
+
+  if (carry.length > 0 && !skipFirst && !skippingLongLine) {
+    const inspected = parseMiddleLineForUserInput(carry, false);
+    if (inspected.kind === 'user') {
+      return { found: true, exhaustive: false, record: inspected.record };
+    }
+    if (inspected.kind === 'unknown') {
+      hadUnclassifiedLine = true;
+    }
+  }
+
+  return {
+    found: false,
+    exhaustive: offset >= endOffset && !hadUnclassifiedLine && !skippingLongLine,
+    record: null,
   };
 }
 
@@ -1126,7 +1468,7 @@ function discoverCandidates(brainDir, envOpts, startTime = Date.now()) {
   return { candidates, discoveryPartial, discoverySkippedErrors };
 }
 
-function inspectSessionCandidate(candidate, envOpts) {
+function inspectSessionCandidate(candidate, envOpts, deadlineAt = Infinity) {
   let opened;
   try {
     opened = openTranscriptReadOnly(candidate.conversationId, envOpts);
@@ -1141,23 +1483,75 @@ function inspectSessionCandidate(candidate, envOpts) {
     try {
       const sizeBytes = Number(opened.stat.size);
       const mtimeNs = opened.stat.mtimeNs;
-      const { headRecords, tailRecords, headBuf } = parseHeadAndTailRecords(opened.fd, sizeBytes);
-      let { startedAt, firstPrompt, workspaces } = extractHeadMetadata(headRecords, mtimeNs);
-      let approxSteps = extractApproxSteps(tailRecords, headRecords, sizeBytes);
-      if (
+      const {
+        headRecords,
+        tailRecords,
+        headBuf,
+        middleScanStart,
+        middleScanEnd,
+        skipPartialMiddleStart,
+      } = parseHeadAndTailRecords(opened.fd, sizeBytes);
+
+      const usePartialHead =
         sizeBytes > HEAD_READ_BYTES
         && headRecords.length === 0
-        && tailRecords.length === 0
-        && approxSteps === 0
-        && !firstPrompt
-        && hasNonEmptyJsonHead(headBuf)
-      ) {
-        const partialMeta = extractPartialFirstLineMetadata(headBuf, mtimeNs);
-        startedAt = partialMeta.startedAt;
-        firstPrompt = partialMeta.firstPrompt;
-        workspaces = partialMeta.workspaces;
-        approxSteps = partialMeta.approxSteps;
+        && hasNonEmptyJsonHead(headBuf);
+      const meta = usePartialHead
+        ? extractPartialFirstLineMetadata(headBuf, mtimeNs, tailRecords)
+        : extractHeadMetadata(headRecords, mtimeNs, tailRecords);
+
+      let { startedAt, firstPrompt, workspaces, isSubagent, hasUserInput, firstHeadType } = meta;
+      let approxSteps = extractApproxSteps(tailRecords, headRecords, sizeBytes);
+      if (approxSteps === 0 && Number.isInteger(meta.approxSteps) && meta.approxSteps > 0) {
+        approxSteps = meta.approxSteps;
       }
+
+      if (!hasUserInput && firstHeadType === 'SYSTEM_MESSAGE' && sizeBytes > HEAD_READ_BYTES) {
+        const middleRes = scanMiddleForUserInput(
+          opened.fd,
+          middleScanStart,
+          middleScanEnd,
+          skipPartialMiddleStart,
+          deadlineAt
+        );
+        if (middleRes.found) {
+          hasUserInput = true;
+          isSubagent = false;
+          const rec = middleRes.record;
+          if (rec) {
+            const extraWorkspaces = new Set();
+            collectExplicitFromObject(rec, extraWorkspaces);
+            if (isPlainObject(rec.metadata)) {
+              collectExplicitFromObject(rec.metadata, extraWorkspaces);
+            }
+            const rawPrompt =
+              (typeof rec.content === 'string' && rec.content.length > 0 ? rec.content : '')
+              || (typeof rec.text === 'string' && rec.text.length > 0 ? rec.text : '')
+              || (typeof rec.message === 'string' && rec.message.length > 0 ? rec.message : '');
+            if (rawPrompt) {
+              extractMetadataHeaderWorkspaces(rawPrompt, extraWorkspaces);
+              if (!firstPrompt) {
+                const cleaned = cleanUserPromptText(rawPrompt);
+                if (cleaned) {
+                  firstPrompt = clipSingleLine(cleaned, MAX_FIRST_PROMPT_CHARS);
+                }
+              }
+            }
+            if (extraWorkspaces.size > 0) {
+              const combined = [...workspaces];
+              for (const w of extraWorkspaces) {
+                if (!combined.includes(w)) combined.push(w);
+              }
+              const hasNonBareHome = combined.some((w) => !isBareHomeDir(w));
+              workspaces = (hasNonBareHome ? combined.filter((w) => !isBareHomeDir(w)) : combined).slice(0, MAX_WORKSPACES);
+            }
+          }
+        } else if (!middleRes.exhaustive) {
+          // Bounded scan hit cap or deadline before scanning the whole file: fail open.
+          isSubagent = false;
+        }
+      }
+
       const updatedAt = mtimeNsToIso(mtimeNs);
 
       return {
@@ -1170,6 +1564,7 @@ function inspectSessionCandidate(candidate, envOpts) {
           first_prompt: firstPrompt,
           workspaces,
         },
+        isSubagent,
         skippedError: false,
       };
     } catch {
@@ -1188,8 +1583,9 @@ function inspectSessionCandidate(candidate, envOpts) {
  * List recent Antigravity conversation sessions under brainDir in bounded read-only mode.
  */
 export function listRecentSessions(options = {}, envOpts = {}) {
-  const { limit, queryFilter, workspaceFilter, includeEmpty } = parseOptions(options);
+  const { limit, queryFilter, workspaceFilter, includeEmpty, includeSubagents } = parseOptions(options);
   const startTime = Date.now();
+  const deadlineAt = startTime + SESSION_LIST_DEADLINE_MS;
   const brainDir = resolveBrainDir(envOpts);
 
   let brainStat;
@@ -1218,13 +1614,13 @@ export function listRecentSessions(options = {}, envOpts = {}) {
     if (sessions.length >= limit) {
       break;
     }
-    if (totalScanned >= MAX_SESSIONS_SCAN || Date.now() - startTime >= SESSION_LIST_DEADLINE_MS) {
+    if (totalScanned >= MAX_SESSIONS_SCAN || Date.now() >= deadlineAt) {
       partial = true;
       break;
     }
 
     totalScanned += 1;
-    const { session, skippedError } = inspectSessionCandidate(candidates[i], envOpts);
+    const { session, isSubagent, skippedError } = inspectSessionCandidate(candidates[i], envOpts, deadlineAt);
     if (skippedError) {
       partial = true;
       continue;
@@ -1235,11 +1631,14 @@ export function listRecentSessions(options = {}, envOpts = {}) {
     if (!includeEmpty && session.approx_steps === 0 && !session.first_prompt) {
       continue;
     }
+    if (!includeSubagents && isSubagent) {
+      continue;
+    }
     if (!matchesSessionFilters(session, queryFilter, workspaceFilter)) {
       continue;
     }
 
-    sessions.push(session);
+    sessions.push(isSubagent ? { ...session, is_subagent: true } : session);
   }
 
   return {

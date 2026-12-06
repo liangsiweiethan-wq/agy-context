@@ -8,12 +8,14 @@
 
 ## 核心特性
 
-### 1. 严格只读的增量字节偏移 SQLite FTS5 索引（Schema v4）
+### 1. 严格只读的增量字节偏移 SQLite FTS5 索引（Schema v5 + LRU 自动回收）
 
 - **零侵入只读访问**：通过 `openSync(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)`（POSIX 上内核级阻止符号链接并防止 FIFO/命名管道阻塞）+ `fstatSync` 校验 `dev`/`ino` 后以 256 KiB 分块流式只读读取会话日志，绝不修改、截断或锁定 `brain/` 目录中的原始文件。
 - **优先高精度日志与自动回退**：优先读取 `transcript_full.jsonl`；缺失时自动回退至 `transcript.jsonl`，当后续生成 `transcript_full.jsonl` 时自动重建缓存。
-- **增量追加与抗并发写入**：在每会话独立的 SQLite 数据库（`<dataDir>/cache/<conversation_id>.sqlite`）中持久化 `byte_offset`、`source_dev`、`source_ino`、`source_mtime_ns`、`prefix_sha256`、`file_size` 与 `schema_version`（`'4'`）；每次查询仅读取新增字节，并自动跳过尚未写完的尾部半行 JSONL。
-- **自动自愈重建**：当日志被截断/重写（`fileSize < savedByteOffset`）、内容指纹变化（`prefix_sha256` / `dev` / `ino` 不匹配）、发生同大小覆盖（`mtimeNs` 变化）、源文件切换、旧版本 Schema（如 v2/v3 -> v4）或真正遇到 SQLite 损坏时自动重建索引（绝不因 `SQLITE_BUSY` 等瞬态锁冲突误删缓存）。
+- **增量追加与抗并发写入**：在每会话独立的 SQLite 数据库（`<dataDir>/cache/<conversation_id>.sqlite`）中持久化 `byte_offset`、`source_dev`、`source_ino`、`source_mtime_ns`、`prefix_sha256`、`file_size` 与 `schema_version`（`'5'`）；每次查询仅读取新增字节，并自动跳过尚未写完的尾部半行 JSONL。
+- **去重存储、压缩重建与双向查询计划优化**：Schema v5 使用无冗余内容的 `content='', contentless_delete=1` FTS5 虚拟表并在 `steps.fts_text` 未清洗变化时存 `NULL`（查询侧以 `COALESCE(s.fts_text, s.raw_text)` 透明回读，并在完整重建后执行 `VACUUM` 与 `WAL` 截断检查点以释放空闲页；若因超时分段提交则通过 `vacuum_pending` 在后续完成时补齐压缩），显著降低缓存磁盘占用；广域检索通过 `steps_fts CROSS JOIN steps s` 强制优先驱动倒排索引，窄范围（`<= 1000` 步）`after_step`/`before_step` 查询则保留主键范围索引避免额外扫描。
+- **安全自动 LRU 缓存回收（`src/cache-gc.mjs`）**：热缓存命中时按 60 秒节流刷新缓存库 `utimesSync` 时间戳（绝不触碰 `brain/` 源文件）；写入或跨会话检索结束后按 5 分钟节流与协同时限先仅通过 `mtimeNs` 统计容量（默认 `256 MiB` / `100` 个库），超限时再按表结构、`cjk_bigrams` FTS5 定义及元数据严格校验插件归属，并通过 `PRAGMA locking_mode=EXCLUSIVE` + `PRAGMA journal_mode=DELETE` 与 `BEGIN EXCLUSIVE` 验证无其他读写连接后才从旧到新清理（POSIX 持有排他锁期间即删 `.sqlite`，Windows 关闭后清理并校验 `dev`/`ino` 后处理遗留 sidecar，始终保护当前请求、跳过外部或正忙 `.sqlite` 与符号链接），默认降至上限的 85%；可通过 `AGY_TRANSCRIPT_CACHE_MAX_MB` / `AGY_TRANSCRIPT_CACHE_MAX_FILES` 调整上限（设为 `0` 关闭）。
+- **自动自愈重建**：当日志被截断/重写（`fileSize < savedByteOffset`）、内容指纹变化（`prefix_sha256` / `dev` / `ino` 不匹配）、发生同大小覆盖（`mtimeNs` 变化）、源文件切换、旧版本 Schema（如 v2/v3/v4 -> v5）或真正遇到 SQLite 损坏时自动重建索引（绝不因 `SQLITE_BUSY` 等瞬态锁冲突误删缓存）。
 
 ### 2. 中英文双语检索、显式 `OR`、同义词扩展与 ReDoS 安全正则
 
@@ -23,7 +25,7 @@
 - **3 阶段零命中智能扩展（`expand: true` 默认开启）**：
   - **Stage 1 (`exact`)**：精确多分支 FTS5 检索。
   - **Stage 2 (`expanded`)**：仅当 Stage 1 返回 0 命中时触发，基于内置 116 组双向中英文工程/运维/MCP/Antigravity 同义词簇（单簇最多 4 词、总计不超过 24 个子句，如 `压缩 ↔ compact/compaction`、`报错 ↔ error/exception/failure`、`限流 ↔ 429/rate-limit`、`回水 ↔ rehydrate`）自动扩展并二次校验 ≥ 3 字 CJK 同义词组（返回 `match_mode: "expanded"` 与 `expanded_terms`）。
-  - **Stage 3 (`relaxed`)**：仅当 Stage 1 与 Stage 2 均 0 命中时触发，将单分支多词 `AND` 查询放宽为最多 8 个单元的 `OR` 检索（命中时返回 `match_mode: "relaxed"`；若全部阶段均 0 命中则返回 `match_mode: "exact"`）。
+  - **Stage 3 (`relaxed`)**：仅当 Stage 1 与 Stage 2 均 0 命中时触发，支持将单分支或多分支中的多词组合拆解并过滤常见中英文虚词/停用词（如 `the`/`of`/`的`/`在`/`和`），放宽为最多 8 个去重单元的 `OR` 检索（命中时返回 `match_mode: "relaxed"`；若全部阶段均 0 命中则返回 `match_mode: "exact"`）。
 - **双层 ReDoS 安全正则检索（`mode: "regex"`）**：第一层通过线性静态 AST/栈扫描校验正则（限制长度 `<= 200`、禁止反向引用 `\1`/`\k<...>`、环视 `(?=...)`/`(?<=...)`、外层重复次数 `max > 1` 的嵌套量词与带量词分支如 `(a+)+`/`(a|b)+`、未间隔固定原子（`min === max >= 1`）的相邻可变长量词、`> 8` 个可变长量词、`> 4` 个无界量词及超大重复次数 `{n,m}`，编译为 `'iu'` 并对非法模式抛出 `INVALID_REGEX`）；第二层将正则批处理（每批 `25` 步）卸载到独立 `node:worker_threads`（`src/regex-worker.mjs`）并行冷启动并以 `SharedArrayBuffer`/`Atomics.wait()` 同步等待，预算按热 Worker 单会话 `250 ms` / 跨会话 `600 ms`（进程内首次冷启动设 `750 ms` / `1000 ms` 上限）分配——Worker 内正则匹配超时立即 `worker.terminate()` 硬抢占中止回溯并返回 `partial: true`，防止正则回溯卡死主 stdio 事件循环；前置/穿插的同步 SQLite 查询与增量断点提交则配合协作式超时校验（`busy_timeout` 钳制至 `0 ms` 级并预留约 `50 ms` 提交窗口）。
 - **三种排序模式（`sort`）**：
   - `hybrid`（默认）：综合 BM25 相关性（60%）、步骤近因度（32%）、高信号角色加权（`USER_INPUT` / `PLANNER_RESPONSE` +0.12，`ERROR_MESSAGE` +0.08）以及跨分支/跨会话近因权重。
@@ -32,9 +34,9 @@
 
 ### 3. XML 样板剥离、`is_noise` 降噪、渐进披露与硬性 4096 字节上限
 
-- **高信号保留、XML 清洗与噪声抑制**：Schema v4 在 `steps` 表中同时保留原样 `raw_text`（`USER_INPUT` 原样保留最多 `16,000` 字符且不剥离 XML 标签，供 `transcript_read_steps` 与 `LENGTH(raw_text) AS chars` 使用）与 `fts_text`（`USER_INPUT` 在 `16,000` 字符截断前先行剥离外围样板生成洁净文本，供 `steps_fts` 索引、FTS 校验、非系统正则与摘要生成使用）。线性扫描剥离 `<USER_REQUEST>` 外围的 `<ADDITIONAL_METADATA>`、`<USER_SETTINGS>`、`<CONTEXT_SUMMARY>` 样板并解包 `<USER_REQUEST>`（保留正文内的字面 XML 标签），将 `SYSTEM_MESSAGE`、`CHECKPOINT` 及行首锚定的回水/系统注入记录标记为 `is_noise = 1`（默认屏蔽，可通过 `include_system: true` 或 `role: "system"` 显式召回）。
+- **高信号保留、XML 清洗与噪声抑制**：Schema v5 在 `steps` 表中保留原样 `raw_text`（`USER_INPUT` 原样保留最多 `16,000` 字符且不剥离 XML 标签，供 `transcript_read_steps` 与 `LENGTH(raw_text) AS chars` 使用），对经过清洗且与原文不同的 `USER_INPUT` 写入 `fts_text`（`NULL` 表示与 `raw_text` 一致，全样板清洗后存空串 `''`），供 `steps_fts`、FTS 校验、非系统正则与摘要使用。线性扫描剥离 `<USER_REQUEST>` 外围的 `<ADDITIONAL_METADATA>`、`<USER_SETTINGS>`、`<USER_SETTINGS_CHANGE>`、`<CONTEXT_SUMMARY>` 及尾部注入的 `The following is a <SYSTEM_MESSAGE> not actually sent by the user. ... <SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` 样板并解包 `<USER_REQUEST>`（保留正文内的字面 XML 标签），将 `SYSTEM_MESSAGE`、`CHECKPOINT` 及行首锚定的回水/系统注入记录标记为 `is_noise = 1`（默认屏蔽，可通过 `include_system: true` 或 `role: "system"` 显式召回）。
 - **渐进式披露（`chars` 与 `around_step`）**：所有命中（`hits`）、时间线条目（`entries`）与步骤（`steps`）均附带整数字段 `chars`（`LENGTH(raw_text)`），方便智能体评估步长后通过 `transcript_read_steps` 的 `around_step`/`window` 或 `start_step`..`end_step` 精确回读上下文。
-- **硬性上下文预算守卫**：全部 4 个工具（`transcript_list_sessions`、`transcript_search`、`transcript_read_steps`、`transcript_timeline`）共享 `fitPayloadToByteLimit(..., 4096)`，并在溢出时依次压缩文本、裁剪 `files`/`workspaces`/`expanded_terms`，再二分裁剪条目数量，确保 `content[0].text` 序列化后的 JSON 响应严格 `<= 4096` UTF-8 字节（包括错误响应，绝不截断成非法 JSON）。
+- **精确二分预算守卫**：全部 4 个工具（`transcript_list_sessions`、`transcript_search`、`transcript_read_steps`、`transcript_timeline`）共享 `fitPayloadToByteLimit(..., 4096)`，通过精确二分文本长度充分利用 `<= 4096` UTF-8 字节上限；会话列表超限裁剪时优先保留每条会话的主工作区路径并裁剪尾部条数，而不是整批清空全部 `workspaces`（同时确保包括错误响应在内的全部输出恒为合法 JSON）。
 
 ---
 
@@ -44,7 +46,7 @@
 
 ### 1. `transcript_list_sessions`
 
-按最近修改时间倒序列出本地 Antigravity 会话摘要，支持按关键词或工作区过滤，快速定位跨会话的 `conversation_id`。通过 `opendirSync()` 流式遍历最多 `500` 个根目录条目，并流式只读最多 `80` 个候选会话的头部 64 KiB 与尾部 16 KiB，总协作式耗时上限 `500 ms`。
+按最近修改时间倒序列出本地 Antigravity 会话摘要，支持按关键词或工作区过滤，快速定位跨会话的 `conversation_id`。通过 `opendirSync()` 流式遍历最多 `500` 个根目录条目，并流式只读最多 `120` 个候选会话的头部 64 KiB 与尾部 16 KiB（对以 `SYSTEM_MESSAGE` 开头且头尾均无用户输入的会话附加最多 `2 MiB` 的有界中段探测，触及上限或时限时 fail-open 保留），总协作式耗时上限 `500 ms`。默认过滤确认无用户提问且以 `SYSTEM_MESSAGE` 开头的内部子代理/Swarm 会话，并过滤技能/缓存等内部目录误识别。
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -52,6 +54,7 @@
 | `query` | `string` | 否 | — | 不区分大小写子串过滤（匹配 `conversation_id`、`first_prompt` 或 `workspaces`） |
 | `workspace` | `string` | 否 | — | 不区分大小写工作区路径子串过滤 |
 | `include_empty` | `boolean` | 否 | `false` | 是否包含无步骤且无首条提示词的空会话 |
+| `include_subagents` | `boolean` | 否 | `false` | 是否包含无用户提问且以 `SYSTEM_MESSAGE` 开头的内部子代理/Swarm 会话（启用时标注 `is_subagent: true`） |
 
 ### 2. `transcript_search`
 
@@ -122,6 +125,8 @@
 - `AGY_TRANSCRIPT_SEARCH_BRAIN_DIR`：显式覆盖 `brain/` 根目录路径。
 - `AGY_TRANSCRIPT_SEARCH_DATA_DIR`（或 `PLUGIN_DATA`）：显式覆盖插件数据根目录（缓存将存放在 `<dataDir>/cache/`）。
 - `ANTIGRAVITY_APP_DATA_DIR`：显式覆盖 Antigravity 应用数据前缀（默认 `~/.gemini/antigravity`）。
+- `AGY_TRANSCRIPT_CACHE_MAX_MB`：覆盖 LRU 自动回收的缓存磁盘上限（整数 MiB，默认 `256`，设为 `0` 关闭容量上限）。
+- `AGY_TRANSCRIPT_CACHE_MAX_FILES`：覆盖 LRU 自动回收的缓存库数量上限（整数，默认 `100`，设为 `0` 关闭数量上限）。
 
 ### 安全防护机制
 

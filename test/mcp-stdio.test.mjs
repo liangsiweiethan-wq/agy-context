@@ -175,7 +175,7 @@ describe('MCP Stdio Server End-to-End', () => {
     assert.equal(initRes.id, 1);
     assert.equal(initRes.result.protocolVersion, '2025-03-26');
     assert.equal(initRes.result.serverInfo.name, 'agy-transcript-search');
-    assert.equal(initRes.result.serverInfo.version, '1.1.0');
+    assert.equal(initRes.result.serverInfo.version, '1.2.0');
     assert.ok(initRes.result.capabilities.tools);
 
     // 2. notifications/initialized (must produce NO response) + ping verification
@@ -354,7 +354,7 @@ describe('MCP Stdio Server End-to-End', () => {
   it('exposes createMcpServer lifecycle, protocol guards, error capping, and CLI flags', async () => {
     const server = createMcpServer();
     assert.equal(server.serverInfo.name, SERVER_INFO.name);
-    assert.equal(server.serverInfo.version, '1.1.0');
+    assert.equal(server.serverInfo.version, '1.2.0');
     assert.equal(server.tools.length, 4);
 
     // Bare notifications/initialized before initialize must NOT unlock tools (-32002)
@@ -425,13 +425,13 @@ describe('MCP Stdio Server End-to-End', () => {
 
     const versionOut = execFileSync(process.execPath, [MCP_SERVER_PATH, '--version'], { encoding: 'utf8' });
     assert.equal(versionOut.trim(), SERVER_INFO.version);
-    assert.equal(versionOut.trim(), '1.1.0');
+    assert.equal(versionOut.trim(), '1.2.0');
 
     const helpOut = execFileSync(process.execPath, [MCP_SERVER_PATH, '--help'], { encoding: 'utf8' });
     assert.ok(helpOut.includes('AGY_TRANSCRIPT_SEARCH_BRAIN_DIR'));
   });
 
-  it('supports v1.1.0 tools over stdio: list_sessions, conversation_id="*", OR/synonyms/regex, around_step, noise, <=4096B', async (t) => {
+  it('supports v1.2.0 tools over stdio: subagent filtering, workspaces preservation, conversation_id="*", OR/regex, <=4096B', async (t) => {
     const sandbox = mkdtempSync(join(tmpdir(), 'agy-ts-stdio-v11-'));
     const brainDir = join(sandbox, 'brain');
     const dataDir = join(sandbox, 'plugin_data');
@@ -489,6 +489,12 @@ describe('MCP Stdio Server End-to-End', () => {
       // Ignore on OSes without unprivileged symlinks; regular entries still tested
     }
 
+    // Promptless SYSTEM_MESSAGE subagent session (excluded by default, shown with include_subagents: true)
+    writeConv('conv-v12-subagent', [
+      { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-01T11:00:00Z', content: 'Subagent prompt banner' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T11:01:00Z', content: 'Subagent worker output' },
+    ], baseSec + 70);
+
     // Seed extra oversized-workspace sessions to exercise list_sessions <= 4096 byte trimming over stdio
     for (let i = 0; i < 10; i += 1) {
       writeConv(`conv-v11-pad-${i}`, [
@@ -530,11 +536,11 @@ describe('MCP Stdio Server End-to-End', () => {
       params: {
         protocolVersion: '2025-11-25',
         capabilities: {},
-        clientInfo: { name: 'v11-stdio-client', version: '1.1.0' },
+        clientInfo: { name: 'v12-stdio-client', version: '1.2.0' },
       },
     });
     const initRes = await rpc.nextMessage();
-    assert.equal(initRes.result.serverInfo.version, '1.1.0');
+    assert.equal(initRes.result.serverInfo.version, '1.2.0');
     rpc.sendJson({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
 
     let nextId = 2;
@@ -548,12 +554,23 @@ describe('MCP Stdio Server End-to-End', () => {
       return { isError: res.result.isError, data: JSON.parse(rawText) };
     };
 
-    // 1. transcript_list_sessions: reverse mtime, skips empty & symlink, <= 4096 bytes even with limit=30
+    // 1. transcript_list_sessions: reverse mtime, skips empty/subagent/symlink, preserves workspaces <= 4096B even with limit=30
     const listAll = await callTool('transcript_list_sessions', { limit: 30 });
     assert.equal(listAll.isError, false);
     assert.equal(listAll.data.ok, true);
     assert.equal(listAll.data.sessions[0].conversation_id, 'conv-v11-c');
-    assert.equal(listAll.data.sessions.some(s => s.conversation_id === 'conv-v11-empty' || s.conversation_id === 'conv-v11-sym'), false);
+    assert.equal(listAll.data.sessions.some(s => s.conversation_id === 'conv-v11-empty' || s.conversation_id === 'conv-v11-sym' || s.conversation_id === 'conv-v12-subagent'), false);
+    for (const s of listAll.data.sessions) {
+      if (s.conversation_id !== 'conv-v11-c') {
+        assert.ok(s.workspaces.length >= 1, `Expected workspace preserved on ${s.conversation_id}`);
+      }
+    }
+
+    const listWithSub = await callTool('transcript_list_sessions', { limit: 10, include_subagents: true });
+    assert.equal(listWithSub.isError, false);
+    const subRow = listWithSub.data.sessions.find(s => s.conversation_id === 'conv-v12-subagent');
+    assert.ok(subRow);
+    assert.equal(subRow.is_subagent, true);
 
     // Windows backslash workspace filter
     const listWin = await callTool('transcript_list_sessions', { workspace: 'D:\\projects\\win-app' });

@@ -62,7 +62,17 @@ import {
 } from '../src/extractor.mjs';
 import { MAX_DISCOVERY_CANDIDATES, listRecentSessions } from '../src/sessions.mjs';
 import {
+  DEFAULT_MAX_CACHE_BYTES,
+  DEFAULT_MAX_CACHE_FILES,
+  maybePruneCacheDir,
+  pruneCacheDir,
+  resetPruneThrottleForTests,
+  resolveCachePruneLimits,
+} from '../src/cache-gc.mjs';
+import {
+  buildFtsFromClause,
   getTranscriptTimeline,
+  isNarrowStepWindow,
   readTranscriptSteps,
   searchAcrossSessions,
   searchTranscript,
@@ -1708,7 +1718,7 @@ describe('13. 3-Stage FTS, Synonyms & Legacy v3 Migration', () => {
     assert.equal(zeroRelaxCandidate.match_mode, 'exact');
   });
 
-  it('auto-rebuilds legacy v3 and incomplete v3 SQLite caches to Schema v4 without no-such-column errors', (t) => {
+  it('auto-rebuilds legacy v3, incomplete v3, and v4 SQLite caches to Schema v5 without no-such-column errors', (t) => {
     const { brainDir, envOpts } = makeSandbox(t);
 
     // Case A: full legacy v3 cache (steps lacks is_noise and fts_text)
@@ -1746,7 +1756,7 @@ describe('13. 3-Stage FTS, Synonyms & Legacy v3 Migration', () => {
     checkV3.close();
     assert.equal(colsV3.has('is_noise'), true);
     assert.equal(colsV3.has('fts_text'), true);
-    assert.equal(verV3.value, '4');
+    assert.equal(verV3.value, '5');
 
     // Case B: incomplete legacy v3 cache (old steps missing is_noise/fts_text, AND missing meta & steps_fts)
     const convIncomplete = 'conv-v11-incomplete-v3';
@@ -2355,7 +2365,7 @@ describe('17. Cross-Session Search (conversation_id: "*")', () => {
 // 18. Installer Swap Hardening & Rollback Safety
 // ============================================================================
 describe('18. Installer Swap Hardening & Rollback Safety', () => {
-  it('rejects foreign non-empty target, verifies 4 eager tools & 9 src modules, and rolls back safely on failure', async (t) => {
+  it('rejects foreign non-empty target, verifies 4 eager tools & 10 src modules, and rolls back safely on failure', async (t) => {
     const root = mkdtempSync(join(tmpdir(), 'agy-ts-swap-'));
     t.after(() => {
       rmSync(root, { recursive: true, force: true });
@@ -2411,6 +2421,7 @@ describe('18. Installer Swap Hardening & Rollback Safety', () => {
       'extractor.mjs',
       'synonyms.mjs',
       'sessions.mjs',
+      'cache-gc.mjs',
       'store.mjs',
       'tools.mjs',
       'mcp-server.mjs',
@@ -2627,5 +2638,936 @@ describe('18. Installer Swap Hardening & Rollback Safety', () => {
       readFileSync(join(tamperedParent, preservedTamperedBackup, 'assets', 'keep-sentinel.txt'), 'utf8'),
       'keep-tampered-backup',
     );
+  });
+});
+
+// ============================================================================
+// 19. FTS5 CROSS JOIN Query Plan & Schema v5 Contentless Deduplication
+// ============================================================================
+describe('19. FTS5 CROSS JOIN Query Plan & Schema v5 Storage', () => {
+  it('uses FTS5 virtual table as outer loop, deduplicates fts_text, upgrades v4->v5, and deletes contentless postings', (t) => {
+    const { brainDir, envOpts } = makeSandbox(t, 'agy-ts-v5-');
+    const convId = 'conv-v12-schema-v5';
+
+    const records = [
+      {
+        step_index: 0,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T10:00:00Z',
+        content: '<ADDITIONAL_METADATA>\nBOILERPLATE_ONLY_MARKER\n</ADDITIONAL_METADATA>',
+      },
+      {
+        step_index: 1,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T10:01:00Z',
+        content: '<USER_REQUEST>\nREAL_CLEANED_USER_NEEDLE 压缩部署检查\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nBOILERPLATE_SETTINGS_MARKER\n</USER_SETTINGS_CHANGE>',
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T10:02:00Z',
+        content: 'Assistant response containing UNIQUE_PLANNER_NEEDLE and 压缩优化。',
+      },
+    ];
+    for (let i = 3; i < 60; i += 1) {
+      records.push({
+        step_index: i,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T10:03:00Z',
+        content: `Filler step ${i} without query match`,
+      });
+    }
+
+    const { filePath } = writeConversationLog(brainDir, convId, 'transcript_full.jsonl', records);
+    const syncRes = syncConversationIndex(convId, envOpts);
+    assert.equal(syncRes.ok, true);
+
+    const db = new DatabaseSync(syncRes.dbPath, { readOnly: true });
+    const verRow = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
+    assert.equal(verRow.value, '5');
+
+    const ftsDef = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'steps_fts'").get();
+    assert.match(ftsDef.sql, /content\s*=\s*''/);
+    assert.match(ftsDef.sql, /contentless_delete\s*=\s*1/);
+
+    // Production adaptive FROM helper drives from steps_fts on wide/unbounded windows and PK/noise index on narrow windows
+    const wideClause = buildFtsFromClause(true, { afterStep: null, beforeStep: null, maxStepIndex: 59 });
+    assert.match(wideClause, /\bCROSS JOIN steps s\b/);
+    assert.match(
+      buildFtsFromClause(true, { afterStep: null, beforeStep: 7500, maxStepIndex: 7857 }),
+      /\bCROSS JOIN steps s\b/
+    );
+    const eqp = db
+      .prepare(`EXPLAIN QUERY PLAN SELECT COUNT(*) AS cnt ${wideClause} WHERE steps_fts MATCH ? AND s.is_noise = 0`)
+      .all('"UNIQUE_PLANNER_NEEDLE"');
+    assert.ok(eqp.length >= 2);
+    assert.match(eqp[0].detail, /SCAN steps_fts VIRTUAL TABLE/i);
+
+    const upperNarrowClause = buildFtsFromClause(true, { afterStep: null, beforeStep: 3, maxStepIndex: 59 });
+    assert.match(upperNarrowClause, /\bsteps_fts JOIN steps s\b/);
+    const eqpUpperNarrow = db
+      .prepare(`EXPLAIN QUERY PLAN SELECT COUNT(*) AS cnt ${upperNarrowClause} WHERE steps_fts MATCH ? AND s.is_noise = 0 AND s.step_index <= ?`)
+      .all('"UNIQUE_PLANNER_NEEDLE"', 3);
+    assert.match(eqpUpperNarrow[0].detail, /SEARCH s USING (?:COVERING INDEX idx_steps_noise_step|INTEGER PRIMARY KEY)/i);
+
+    const rangeNarrowClause = buildFtsFromClause(true, { afterStep: 2, beforeStep: 5, maxStepIndex: 59 });
+    assert.match(rangeNarrowClause, /\bsteps_fts JOIN steps s\b/);
+    const eqpNarrow = db
+      .prepare(`EXPLAIN QUERY PLAN SELECT COUNT(*) AS cnt ${rangeNarrowClause} WHERE steps_fts MATCH ? AND s.is_noise = 0 AND s.step_index >= ? AND s.step_index <= ?`)
+      .all('"UNIQUE_PLANNER_NEEDLE"', 2, 5);
+    assert.match(eqpNarrow[0].detail, /SEARCH s USING (?:COVERING INDEX idx_steps_noise_step|INTEGER PRIMARY KEY)/i);
+    assert.equal(isNarrowStepWindow(null, 3, 7857), true);
+    assert.equal(isNarrowStepWindow(null, 7500, 7857), false);
+
+    // Deduplication check: identical PLANNER_RESPONSE stores NULL in fts_text; cleaned USER_INPUT stores non-null
+    const row0 = db.prepare('SELECT raw_text, fts_text FROM steps WHERE step_index = 0').get();
+    const row1 = db.prepare('SELECT raw_text, fts_text FROM steps WHERE step_index = 1').get();
+    const row2 = db.prepare('SELECT raw_text, fts_text FROM steps WHERE step_index = 2').get();
+    db.close();
+
+    assert.equal(row0.fts_text, '');
+    assert.ok(row0.raw_text.includes('BOILERPLATE_ONLY_MARKER'));
+    assert.equal(row1.fts_text, 'REAL_CLEANED_USER_NEEDLE 压缩部署检查');
+    assert.equal(row2.fts_text, null);
+
+    // Empty cleaned USER_INPUT ('') must NOT fall back to raw_text in FTS or regex when include_system=false
+    assert.equal(searchTranscript(convId, 'BOILERPLATE_ONLY_MARKER', {}, envOpts).totalMatches, 0);
+    assert.equal(searchTranscript(convId, 'BOILERPLATE_ONLY_MARKER', { mode: 'regex' }, envOpts).totalMatches, 0);
+    assert.equal(searchTranscript(convId, 'BOILERPLATE_SETTINGS_MARKER', {}, envOpts).totalMatches, 0);
+
+    // Search, OR multi-branch & regex work transparently with COALESCE(fts_text, raw_text)
+    const ftsOr = searchTranscript(convId, 'REAL_CLEANED_USER_NEEDLE OR UNIQUE_PLANNER_NEEDLE', {}, envOpts);
+    assert.equal(ftsOr.totalMatches, 2);
+    assert.deepEqual(ftsOr.hits.map(h => h.step_index).sort((a, b) => a - b), [1, 2]);
+
+    const regexPlanner = searchTranscript(convId, 'UNIQUE_PLANNER_NEEDLE', { mode: 'regex' }, envOpts);
+    assert.deepEqual(regexPlanner.hits.map(h => h.step_index), [2]);
+
+    // Overwrite log (truncation rebuild) verifying contentless_delete removes stale postings
+    writeFileSync(
+      filePath,
+      `${JSON.stringify({ step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:05:00Z', content: 'Replaced content REPLACED_V5_TOKEN' })}\n`,
+      'utf8',
+    );
+    const afterReplace = searchTranscript(convId, 'UNIQUE_PLANNER_NEEDLE', {}, envOpts);
+    assert.equal(afterReplace.totalMatches, 0);
+    const afterNew = searchTranscript(convId, 'REPLACED_V5_TOKEN', {}, envOpts);
+    assert.deepEqual(afterNew.hits.map(h => h.step_index), [2]);
+
+    // Legacy v4 DB (no contentless_delete) auto-upgrades cleanly to Schema v5
+    const convV4 = 'conv-v12-legacy-v4';
+    writeConversationLog(brainDir, convV4, 'transcript_full.jsonl', [
+      { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:00:00Z', content: 'V4_TO_V5_TOKEN' },
+    ]);
+    const dbPathV4 = resolveCacheDbPath(convV4, envOpts);
+    const seedV4 = new DatabaseSync(dbPathV4);
+    seedV4.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE steps (
+        step_index INTEGER PRIMARY KEY,
+        source TEXT NOT NULL,
+        type TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        raw_text TEXT NOT NULL,
+        fts_text TEXT NOT NULL DEFAULT '',
+        preview_text TEXT NOT NULL,
+        files_json TEXT NOT NULL,
+        is_noise INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE VIRTUAL TABLE steps_fts USING fts5(raw_text, cjk_bigrams, tokenize='unicode61');
+      INSERT INTO meta(key, value) VALUES ('schema_version', '4'), ('byte_offset', '10');
+    `);
+    seedV4.close();
+    const syncV4 = syncConversationIndex(convV4, envOpts);
+    assert.equal(syncV4.ok, true);
+    assert.equal(syncV4.rebuilt, true);
+    const verifyV5 = new DatabaseSync(dbPathV4, { readOnly: true });
+    assert.equal(verifyV5.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get().value, '5');
+    assert.equal(verifyV5.prepare("SELECT value FROM meta WHERE key = 'plugin_id'").get().value, 'agy-transcript-search');
+    assert.equal(verifyV5.prepare("SELECT value FROM meta WHERE key = 'vacuum_pending'").get().value, '0');
+    assert.match(verifyV5.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'steps_fts'").get().sql, /contentless_delete\s*=\s*1/);
+    verifyV5.close();
+
+    // Deferred vacuum_pending='1' (left by a timed-out partial rebuild) completes VACUUM on next sync
+    const bloatDb = new DatabaseSync(dbPathV4);
+    bloatDb.exec('CREATE TEMP TABLE _t (x TEXT);');
+    const padRow = 'VACUUM_BLOAT_PAD_'.repeat(200);
+    for (let k = 1; k <= 30; k += 1) {
+      bloatDb.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 0)').run(k, 'MODEL', 'PLANNER_RESPONSE', '2026-12-01T10:01:00Z', padRow, 'pad', '[]');
+    }
+    bloatDb.exec('DELETE FROM steps WHERE step_index >= 1;');
+    bloatDb.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('vacuum_pending', '1')").run();
+    bloatDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    const freelistBefore = bloatDb.prepare('PRAGMA freelist_count').get().freelist_count;
+    bloatDb.close();
+    assert.ok(freelistBefore > 0, 'Expected non-zero freelist pages before deferred VACUUM');
+
+    const afterDeferredSync = syncConversationIndex(convV4, envOpts);
+    assert.equal(afterDeferredSync.ok, true);
+    const verifyVacuumed = new DatabaseSync(dbPathV4, { readOnly: true });
+    assert.equal(verifyVacuumed.prepare("SELECT value FROM meta WHERE key = 'vacuum_pending'").get().value, '0');
+    assert.equal(verifyVacuumed.prepare('PRAGMA freelist_count').get().freelist_count, 0);
+    verifyVacuumed.close();
+
+    // P2-3: Concurrent WAL reader blocking wal_checkpoint(TRUNCATE) must keep vacuum_pending='1' until unblocked
+    const blockedFlagDb = new DatabaseSync(dbPathV4);
+    blockedFlagDb.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('vacuum_pending', '1')").run();
+    blockedFlagDb.close();
+    const walPinReader = new DatabaseSync(dbPathV4, { readOnly: true });
+    walPinReader.exec('BEGIN;');
+    assert.ok(walPinReader.prepare('SELECT COUNT(*) AS c FROM steps').get().c >= 1);
+    const syncedWhileBusy = syncConversationIndex(convV4, envOpts);
+    assert.equal(syncedWhileBusy.ok, true);
+    const checkPendingWhileBusy = new DatabaseSync(dbPathV4, { readOnly: true });
+    assert.equal(checkPendingWhileBusy.prepare("SELECT value FROM meta WHERE key = 'vacuum_pending'").get().value, '1');
+    checkPendingWhileBusy.close();
+    try { walPinReader.exec('ROLLBACK;'); } catch {}
+    walPinReader.close();
+
+    const clearedAfterReaderExit = syncConversationIndex(convV4, envOpts);
+    assert.equal(clearedAfterReaderExit.ok, true);
+    const checkCleared = new DatabaseSync(dbPathV4, { readOnly: true });
+    assert.equal(checkCleared.prepare("SELECT value FROM meta WHERE key = 'vacuum_pending'").get().value, '0');
+    checkCleared.close();
+  });
+});
+
+// ============================================================================
+// 20. Automatic LRU Cache GC (src/cache-gc.mjs)
+// ============================================================================
+describe('20. Automatic LRU Cache GC', () => {
+  it('evicts oldest owned DBs to 85% target, preserves foreign/active/symlinked files, bumps warm LRU, and keeps "*" safe', (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-ts-gc-'));
+    const cacheDir = join(root, 'plugin_data', 'cache');
+    const brainDir = join(root, 'brain');
+    mkdirSync(cacheDir, { recursive: true });
+    mkdirSync(brainDir, { recursive: true });
+    t.after(() => {
+      resetPruneThrottleForTests();
+      rmSync(root, { recursive: true, force: true });
+    });
+
+    const baseSec = Math.floor(Date.now() / 1000) - 500;
+    const createOwnedCacheDb = (name, padChars, mtimeOffsetSec, withWal = false) => {
+      const p = join(cacheDir, name);
+      const db = new DatabaseSync(p);
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE steps (
+          step_index INTEGER PRIMARY KEY,
+          source TEXT NOT NULL,
+          type TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          raw_text TEXT NOT NULL,
+          fts_text TEXT,
+          preview_text TEXT NOT NULL,
+          files_json TEXT NOT NULL,
+          is_noise INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE VIRTUAL TABLE steps_fts USING fts5(raw_text, cjk_bigrams, tokenize='unicode61', content='', contentless_delete=1);
+      `);
+      db.prepare('INSERT INTO meta(key, value) VALUES (?, ?), (?, ?)').run('schema_version', '5', 'source_file', 'transcript_full.jsonl');
+      db.prepare('INSERT INTO steps VALUES (0, ?, ?, ?, ?, NULL, ?, ?, 0)').run('USER', 'USER_INPUT', '2026-12-01T10:00:00Z', 'p'.repeat(padChars), 'p', '[]');
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      db.close();
+      if (withWal) {
+        writeFileSync(`${p}-wal`, Buffer.alloc(16384, 0x62));
+        writeFileSync(`${p}-shm`, Buffer.alloc(4096, 0x63));
+        utimesSync(`${p}-wal`, baseSec + mtimeOffsetSec, baseSec + mtimeOffsetSec);
+        utimesSync(`${p}-shm`, baseSec + mtimeOffsetSec, baseSec + mtimeOffsetSec);
+      } else {
+        rmSync(`${p}-wal`, { force: true });
+        rmSync(`${p}-shm`, { force: true });
+      }
+      utimesSync(p, baseSec + mtimeOffsetSec, baseSec + mtimeOffsetSec);
+      const size = statSync(p).size + (withWal ? statSync(`${p}-wal`).size + statSync(`${p}-shm`).size : 0);
+      return { path: p, size };
+    };
+
+    // Foreign app SQLite DB, adversarial lookalike DB (bad schema/source_file), busy foreign DB, and non-SQLite file must NEVER be touched or count toward quota
+    const foreignSqlite = join(cacheDir, 'foreign-app.sqlite');
+    const foreignConn = new DatabaseSync(foreignSqlite);
+    foreignConn.exec("CREATE TABLE user_notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO user_notes VALUES (1, 'important');");
+    foreignConn.close();
+    utimesSync(foreignSqlite, baseSec - 100, baseSec - 100);
+
+    const adversarialForeign = join(cacheDir, 'adversarial-lookalike.sqlite');
+    const advConn = new DatabaseSync(adversarialForeign);
+    advConn.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE steps (id INTEGER PRIMARY KEY);
+      CREATE TABLE steps_fts (x TEXT);
+      INSERT INTO meta VALUES ('schema_version', '999'), ('source_file', 'notes.csv');
+    `);
+    advConn.close();
+    utimesSync(adversarialForeign, baseSec - 100, baseSec - 100);
+
+    const foreignBusy = join(cacheDir, 'foreign-busy.sqlite');
+    const busyConn = new DatabaseSync(foreignBusy);
+    busyConn.exec('CREATE TABLE user_data (id INTEGER PRIMARY KEY, body TEXT);');
+    busyConn.exec('BEGIN IMMEDIATE;');
+    utimesSync(foreignBusy, baseSec - 100, baseSec - 100);
+
+    const foreignRaw = join(cacheDir, 'unrelated-raw.sqlite');
+    writeFileSync(foreignRaw, 'not-a-sqlite-db', 'utf8');
+    utimesSync(foreignRaw, baseSec - 100, baseSec - 100);
+
+    const dbProtectedOldest = createOwnedCacheDb('protected-oldest.sqlite', 2000, 10, false);
+    const dbSecondOldest = createOwnedCacheDb('second-oldest.sqlite', 24000, 20, true);
+    const dbMid = createOwnedCacheDb('mid.sqlite', 24000, 30, false);
+    const dbNewest = createOwnedCacheDb('newest.sqlite', 2000, 40, false);
+
+    // Under-cap check with foreign/busy DBs present skips DB opens and preserves protected DBs
+    const underCap = pruneCacheDir(cacheDir, {
+      brainDir,
+      maxCacheBytes: 0,
+      maxCacheFiles: 20,
+      protectedDbPath: dbProtectedOldest.path,
+    });
+    assert.equal(underCap.pruned, 0);
+    assert.equal(existsSync(dbProtectedOldest.path), true);
+
+    const totalInitial = dbProtectedOldest.size + dbSecondOldest.size + dbMid.size + dbNewest.size;
+    // Set byte cap strictly below totalInitial so evicting second-oldest reaches <= 85% cap (protecting oldest)
+    const byteCap = Math.max(dbProtectedOldest.size + dbMid.size + dbNewest.size + 1024, totalInitial - Math.floor(dbSecondOldest.size * 0.5));
+    const pruneBytes = pruneCacheDir(cacheDir, {
+      brainDir,
+      maxCacheBytes: byteCap,
+      maxCacheFiles: 0,
+      protectedDbPath: dbProtectedOldest.path,
+    });
+    assert.ok(pruneBytes.pruned >= 1);
+    assert.equal(existsSync(dbSecondOldest.path), false);
+    assert.equal(existsSync(`${dbSecondOldest.path}-wal`), false);
+    assert.equal(existsSync(`${dbSecondOldest.path}-shm`), false);
+    assert.equal(existsSync(dbProtectedOldest.path), true);
+    assert.equal(existsSync(dbNewest.path), true);
+    assert.equal(existsSync(foreignSqlite), true);
+    assert.equal(existsSync(adversarialForeign), true);
+    assert.equal(existsSync(foreignBusy), true);
+    assert.equal(existsSync(foreignRaw), true);
+
+    try { busyConn.exec('ROLLBACK;'); } catch {}
+    busyConn.close();
+
+    // Even with a single owned DB left unprotected and active foreign DBs present, foreign DBs never inflate quota
+    // Active WAL reader snapshot (BEGIN + SELECT) must block eviction via WAL->DELETE exclusive check
+    const activeReaderConn = new DatabaseSync(dbMid.path);
+    activeReaderConn.exec('BEGIN;');
+    assert.equal(activeReaderConn.prepare('SELECT COUNT(*) AS c FROM steps').get().c, 1);
+    try {
+      const whileReading = pruneCacheDir(cacheDir, {
+        brainDir,
+        maxCacheBytes: 0,
+        maxCacheFiles: 1,
+        protectedDbPath: dbProtectedOldest.path,
+      });
+      assert.equal(existsSync(dbMid.path), true, 'DB with active WAL reader snapshot must NOT be evicted');
+      assert.equal(existsSync(dbNewest.path), false, 'Idle newest unprotected DB is evicted instead');
+      assert.ok(whileReading.kept >= 2);
+    } finally {
+      try { activeReaderConn.exec('ROLLBACK;'); } catch {}
+      activeReaderConn.close();
+    }
+
+    // Active WAL write txn must also block eviction, and once released, real WAL DB + sidecars evict cleanly
+    const activeConn = new DatabaseSync(dbMid.path);
+    activeConn.exec('BEGIN IMMEDIATE;');
+    try {
+      const whileLocked = pruneCacheDir(cacheDir, {
+        brainDir,
+        maxCacheBytes: 0,
+        maxCacheFiles: 1,
+        protectedDbPath: dbProtectedOldest.path,
+      });
+      assert.equal(existsSync(dbMid.path), true, 'Locked active DB must NOT be unlinked by GC');
+      assert.ok(whileLocked.kept >= 2);
+    } finally {
+      try { activeConn.exec('ROLLBACK;'); } catch {}
+      activeConn.close();
+    }
+
+    // Now unlocked, file-count cap = 1 evicts remaining unprotected dbMid with zero leftover sidecar/journal files
+    const pruneFiles = pruneCacheDir(cacheDir, {
+      brainDir,
+      maxCacheBytes: 0,
+      maxCacheFiles: 1,
+      protectedDbPath: dbProtectedOldest.path,
+    });
+    assert.equal(pruneFiles.pruned, 1);
+    assert.equal(existsSync(dbMid.path), false);
+    assert.equal(existsSync(`${dbMid.path}-wal`), false);
+    assert.equal(existsSync(`${dbMid.path}-shm`), false);
+    assert.equal(existsSync(`${dbMid.path}-journal`), false);
+    assert.equal(existsSync(dbProtectedOldest.path), true);
+    assert.equal(existsSync(foreignSqlite), true);
+    assert.equal(existsSync(adversarialForeign), true);
+    assert.equal(existsSync(foreignBusy), true);
+    assert.equal(existsSync(foreignRaw), true);
+
+    // 0/0 disables pruning
+    const disabledRes = pruneCacheDir(cacheDir, { brainDir, maxCacheBytes: 0, maxCacheFiles: 0 });
+    assert.equal(disabledRes.skipped, true);
+
+    // Env var resolution
+    const prevMb = process.env.AGY_TRANSCRIPT_CACHE_MAX_MB;
+    const prevFiles = process.env.AGY_TRANSCRIPT_CACHE_MAX_FILES;
+    try {
+      process.env.AGY_TRANSCRIPT_CACHE_MAX_MB = '0';
+      process.env.AGY_TRANSCRIPT_CACHE_MAX_FILES = '42';
+      assert.deepEqual(resolveCachePruneLimits(), { maxCacheBytes: 0, maxCacheFiles: 42 });
+      delete process.env.AGY_TRANSCRIPT_CACHE_MAX_MB;
+      delete process.env.AGY_TRANSCRIPT_CACHE_MAX_FILES;
+      assert.deepEqual(resolveCachePruneLimits(), {
+        maxCacheBytes: DEFAULT_MAX_CACHE_BYTES,
+        maxCacheFiles: DEFAULT_MAX_CACHE_FILES,
+      });
+    } finally {
+      if (prevMb === undefined) delete process.env.AGY_TRANSCRIPT_CACHE_MAX_MB;
+      else process.env.AGY_TRANSCRIPT_CACHE_MAX_MB = prevMb;
+      if (prevFiles === undefined) delete process.env.AGY_TRANSCRIPT_CACHE_MAX_FILES;
+      else process.env.AGY_TRANSCRIPT_CACHE_MAX_FILES = prevFiles;
+    }
+
+    // Rejects cache overlapping brainDir
+    assert.throws(
+      () => pruneCacheDir(brainDir, { brainDir, maxCacheBytes: 100 }),
+      err => err && err.code === 'CACHE_BRAIN_OVERLAP',
+    );
+
+    // Rejects symlinked cache dir & never unlinks symlinked .sqlite target
+    const outsideVictim = join(root, 'outside-victim.sqlite');
+    writeFileSync(outsideVictim, 'keep-me-intact', 'utf8');
+    const symSqlite = join(cacheDir, 'evil-link.sqlite');
+    if (trySymlink(outsideVictim, symSqlite, 'file')) {
+      pruneCacheDir(cacheDir, { brainDir, maxCacheBytes: 100, maxCacheFiles: 1, protectedDbPath: dbProtectedOldest.path });
+      assert.equal(readFileSync(outsideVictim, 'utf8'), 'keep-me-intact');
+      assert.equal(existsSync(symSqlite), true);
+    }
+    const symDir = join(root, 'sym-cache-dir');
+    if (trySymlink(cacheDir, symDir, 'dir')) {
+      assert.throws(
+        () => pruneCacheDir(symDir, { brainDir, maxCacheBytes: 100 }),
+        err => err && err.code === 'SYMLINK_NOT_ALLOWED',
+      );
+    }
+
+    // syncConversationIndex throttle, warm LRU touch, and searchAcrossSessions("*") protection
+    resetPruneThrottleForTests();
+    const { brainDir: sBrain, envOpts: sEnv } = makeSandbox(t, 'agy-ts-sync-gc-');
+    const f1 = writeConversationLog(sBrain, 'conv-gc-1', 'transcript_full.jsonl', [
+      { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:00:00Z', content: 'CROSS_GC_NEEDLE session one' },
+    ]).filePath;
+    const f2 = writeConversationLog(sBrain, 'conv-gc-2', 'transcript_full.jsonl', [
+      { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:01:00Z', content: 'CROSS_GC_NEEDLE session two' },
+    ]).filePath;
+    utimesSync(f1, baseSec + 10, baseSec + 10);
+    utimesSync(f2, baseSec + 20, baseSec + 20);
+
+    // Cross-session "*" search with maxCacheFiles=1 MUST NOT evict conv-gc-1 before querying it!
+    const crossRes = searchAcrossSessions('CROSS_GC_NEEDLE', { max_sessions: 5 }, { ...sEnv, maxCacheFiles: 1, forcePrune: true });
+    assert.equal(crossRes.totalMatches, 2);
+    assert.deepEqual(crossRes.hits.map(h => h.conversation_id).sort(), ['conv-gc-1', 'conv-gc-2']);
+
+    // Force older mtime on conv-gc-1 cache, verify warm hit bumps its LRU timestamp via touchCacheDbLru
+    const db1Path = resolveCacheDbPath('conv-gc-1', sEnv);
+    const db2Path = resolveCacheDbPath('conv-gc-2', sEnv);
+    utimesSync(db1Path, baseSec + 5, baseSec + 5);
+    utimesSync(db2Path, baseSec + 50, baseSec + 50);
+    resetPruneThrottleForTests();
+    const warmHit = searchTranscript('conv-gc-1', 'CROSS_GC_NEEDLE', {}, sEnv);
+    assert.equal(warmHit.totalMatches, 1);
+    assert.ok(statSync(db1Path).mtimeMs > (baseSec + 50) * 1000, 'Warm cache hit must bump LRU mtime above idle db2');
+
+    // Prune down to 1 via maybePruneCacheDir(forcePrune:true): db1 (warm-bumped) MUST survive while db2 is evicted,
+    // and the 5-min throttle timestamp is recorded for this cache directory.
+    const afterWarmPrune = maybePruneCacheDir(resolveCacheDir(sEnv), {
+      brainDir: sBrain,
+      maxCacheBytes: 0,
+      maxCacheFiles: 1,
+      forcePrune: true,
+    });
+    assert.equal(afterWarmPrune.pruned, 1);
+    assert.equal(existsSync(db1Path), true);
+    assert.equal(existsSync(db2Path), false);
+
+    // Re-seed db2 and verify 5-min throttle blocks immediate post-write GC until throttle resets
+    syncConversationIndex('conv-gc-2', { ...sEnv, maxCacheFiles: 1 });
+    assert.equal(existsSync(db1Path), true);
+    resetPruneThrottleForTests();
+    utimesSync(db1Path, baseSec + 5, baseSec + 5);
+    writeConversationLog(sBrain, 'conv-gc-2', 'transcript_full.jsonl', [
+      { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:01:00Z', content: 'CROSS_GC_NEEDLE session two updated' },
+    ]);
+    syncConversationIndex('conv-gc-2', { ...sEnv, maxCacheFiles: 1 });
+    assert.equal(existsSync(db1Path), false);
+    assert.equal(existsSync(db2Path), true);
+
+    // P1-2: keepOpen:true pins the open WAL connection across query stages so GC without protectedDbPath cannot evict it
+    const f3 = writeConversationLog(sBrain, 'conv-gc-3', 'transcript_full.jsonl', [
+      { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:02:00Z', content: 'CROSS_GC_NEEDLE session three' },
+    ]).filePath;
+    utimesSync(f3, baseSec + 30, baseSec + 30);
+    syncConversationIndex('conv-gc-3', { ...sEnv, skipCachePrune: true });
+    const db3Path = resolveCacheDbPath('conv-gc-3', sEnv);
+    utimesSync(db2Path, baseSec + 1, baseSec + 1);
+    utimesSync(db3Path, baseSec + 60, baseSec + 60);
+
+    const pinned = syncConversationIndex('conv-gc-2', {
+      ...sEnv,
+      keepOpen: true,
+      skipCachePrune: true,
+      skipTouchLru: true,
+    });
+    assert.ok(pinned.db && pinned.db.isOpen !== false);
+    const gcWhilePinned = pruneCacheDir(resolveCacheDir(sEnv), {
+      brainDir: sBrain,
+      maxCacheBytes: 0,
+      maxCacheFiles: 1,
+    });
+    assert.equal(existsSync(db2Path), true, 'Open keepOpen handle must block concurrent GC eviction');
+    assert.equal(gcWhilePinned.pruned, 1);
+    assert.equal(existsSync(db3Path), false);
+    pinned.db.close();
+
+    // Once handle is closed and another cache is synced, the idle older DB can be evicted normally
+    syncConversationIndex('conv-gc-3', { ...sEnv, skipCachePrune: true });
+    utimesSync(db2Path, baseSec + 1, baseSec + 1);
+    utimesSync(db3Path, baseSec + 60, baseSec + 60);
+    const gcAfterClose = pruneCacheDir(resolveCacheDir(sEnv), {
+      brainDir: sBrain,
+      maxCacheBytes: 0,
+      maxCacheFiles: 1,
+    });
+    assert.equal(gcAfterClose.pruned, 1);
+    assert.equal(existsSync(db2Path), false);
+    assert.equal(existsSync(db3Path), true);
+  });
+});
+
+// ============================================================================
+// 21. v1.2.0 Prompt Cleaning, Subagents, Relaxation & Exact 4KB Packing
+// ============================================================================
+describe('21. v1.2.0 Cleaning, Subagent Filter, Relaxation & 4KB Packing', () => {
+  it('strips USER_SETTINGS_CHANGE and harness trailing SYSTEM_MESSAGE outside USER_REQUEST only', () => {
+    const wrapped = [
+      '<USER_REQUEST>',
+      'Actual prompt with <SYSTEM_MESSAGE>literal inside</SYSTEM_MESSAGE> kept.',
+      '</USER_REQUEST>',
+      '<USER_SETTINGS_CHANGE>',
+      'Model changed to X',
+      '</USER_SETTINGS_CHANGE>',
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      'Subagent timeout notice',
+      '</SYSTEM_MESSAGE>',
+    ].join('\n');
+
+    const cleaned = cleanUserPromptText(wrapped);
+    assert.equal(cleaned, 'Actual prompt with <SYSTEM_MESSAGE>literal inside</SYSTEM_MESSAGE> kept.');
+
+    // Literal SYSTEM_MESSAGE without harness preamble must NOT be stripped
+    const literalOutside = 'Check <SYSTEM_MESSAGE>keep this block</SYSTEM_MESSAGE> carefully.';
+    assert.equal(cleanUserPromptText(literalOutside), literalOutside);
+
+    // Unpaired preamble must not disable scanning later valid preamble + SYSTEM_MESSAGE,
+    // and two separate USER_REQUEST blocks must not swallow USER_SETTINGS_CHANGE in between.
+    const multiComplex = [
+      'Literal mention The following is a <SYSTEM_MESSAGE> not actually sent by the user. (no block)',
+      '<USER_REQUEST>First prompt.</USER_REQUEST>',
+      '<USER_SETTINGS_CHANGE>Model changed mid-turn</USER_SETTINGS_CHANGE>',
+      '<USER_REQUEST>Second prompt.</USER_REQUEST>',
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. Valid trailing notice.',
+      '<SYSTEM_MESSAGE>\nActive Workspaces: /srv/injected\n</SYSTEM_MESSAGE>',
+    ].join('\n');
+    const cleanedComplex = cleanUserPromptText(multiComplex);
+    assert.equal(cleanedComplex.includes('Model changed mid-turn'), false);
+    assert.equal(cleanedComplex.includes('/srv/injected'), false);
+    assert.ok(cleanedComplex.includes('First prompt.'));
+    assert.ok(cleanedComplex.includes('Second prompt.'));
+
+    // Two harness preambles with user prose between them must NOT swallow user prose,
+    // and nested <SYSTEM_MESSAGE> blocks must strip completely cleanly.
+    const doublePreambleWithProse = [
+      'Literal preamble The following is a <SYSTEM_MESSAGE> not actually sent by the user.',
+      'Important multi-line user question kept safe.',
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. Notice.',
+      '<SYSTEM_MESSAGE>',
+      'Outer system wrapper',
+      '<SYSTEM_MESSAGE>Inner nested system wrapper</SYSTEM_MESSAGE>',
+      'Trailing injected text /srv/nested-evil',
+      '</SYSTEM_MESSAGE>',
+    ].join('\n');
+    const cleanedDouble = cleanUserPromptText(doublePreambleWithProse);
+    assert.ok(cleanedDouble.includes('Important multi-line user question kept safe.'));
+    assert.equal(cleanedDouble.includes('/srv/nested-evil'), false);
+
+    // Same-line double harness preamble with user prose in between MUST keep the prose
+    const sameLineDoublePreamble =
+      'Literal The following is a <SYSTEM_MESSAGE> not actually sent by the user. Keep these words. '
+      + 'The following is a <SYSTEM_MESSAGE> not actually sent by the user. Notice.\n'
+      + '<SYSTEM_MESSAGE>\nTrailing injected system block\n</SYSTEM_MESSAGE>';
+    const cleanedSameLine = cleanUserPromptText(sameLineDoublePreamble);
+    assert.ok(cleanedSameLine.includes('Keep these words.'));
+    assert.equal(cleanedSameLine.includes('Trailing injected system block'), false);
+  });
+
+  it('filters skill/cache paths, deprioritizes bare home dirs, hides subagents by default, and retains session workspaces <=4096B', (t) => {
+    const { brainDir, envOpts } = makeSandbox(t, 'agy-ts-v12-list-');
+    const bareHome = ['', 'Users', 'demo'].join('/');
+    const realProject = ['', 'Users', 'demo', 'projects', 'real-app'].join('/');
+    const skillsPath = ['', 'Users', 'demo', '.gemini', 'config', 'skills', 'auto-swarm', 'SKILL.md'].join('/');
+    const pluginSkillsPath = ['', 'Users', 'demo', '.gemini', 'config', 'plugins', 'agy-fast', 'skills', 'fast', 'SKILL.md'].join('/');
+    const agentsSkillsPath = ['', 'Users', 'demo', '.agents', 'skills', 'code-review', 'SKILL.md'].join('/');
+    const pluginSrcExplicit = ['', 'Users', 'demo', '.gemini', 'config', 'plugins', 'my-custom-plugin'].join('/');
+
+    const mainFile = writeConversationLog(brainDir, 'conv-main-user', 'transcript_full.jsonl', [
+      {
+        step_index: 0,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T10:00:00Z',
+        content: [
+          `Active Workspaces: ${bareHome}, ${realProject}`,
+          '<USER_REQUEST>',
+          `Inspect ${skillsPath} and ${pluginSkillsPath} and ${agentsSkillsPath} SUBAGENT_CROSS_NEEDLE`,
+          '</USER_REQUEST>',
+          '<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>',
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user. System note.\n\n<SYSTEM_MESSAGE>\nRehydrate\n</SYSTEM_MESSAGE>',
+        ].join('\n'),
+      },
+    ]).filePath;
+
+    const explicitPluginFile = writeConversationLog(brainDir, 'conv-explicit-plugin', 'transcript_full.jsonl', [
+      {
+        step_index: 0,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T10:01:00Z',
+        workspaces: ['.agents/skills/tool', '.gemini/cache/abc', pluginSrcExplicit],
+        content: [
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user. Note.',
+          '<SYSTEM_MESSAGE>',
+          '<SYSTEM_MESSAGE>nested inner system note</SYSTEM_MESSAGE>',
+          'Active Workspaces: /srv/injected-fake',
+          '</SYSTEM_MESSAGE>',
+          '<USER_SETTINGS_CHANGE>changed</USER_SETTINGS_CHANGE>',
+          `Active Workspaces: ${pluginSrcExplicit}`,
+          '<USER_REQUEST>',
+          `Develop custom plugin at ${realProject}/sub/.agents/skills/helper/SKILL.md.`,
+          '</USER_REQUEST>',
+        ].join('\n'),
+      },
+    ]).filePath;
+
+    const subagentFile = writeConversationLog(brainDir, 'conv-subagent-worker', 'transcript_full.jsonl', [
+      {
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        created_at: '2026-12-01T10:02:00Z',
+        content: 'Subagent initial system prompt',
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T10:02:05Z',
+        content: 'Subagent internal execution step SUBAGENT_CROSS_NEEDLE',
+      },
+    ]).filePath;
+
+    // Oversized >64 KiB first SYSTEM_MESSAGE followed by PLANNER_RESPONSE (must still be classified subagent!)
+    const bigLineSubagent =
+      `${JSON.stringify({ step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-01T10:02:10Z', content: `Big subagent sys ${'z'.repeat(70000)}` })}\n`
+      + `${JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:02:15Z', content: 'Big subagent tail planner' })}\n`;
+    const bigSubagentFile = writeConversationLog(brainDir, 'conv-big-subagent', 'transcript_full.jsonl', bigLineSubagent).filePath;
+
+    // Long head SYSTEM_MESSAGEs pushing real USER_INPUT into tail 16 KiB MUST remain visible user session!
+    const headSysRecords = Array.from({ length: 12 }, (_, idx) => ({
+      step_index: idx,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      created_at: '2026-12-01T10:02:20Z',
+      content: `Initial long system instruction chunk ${idx} ${'y'.repeat(6200)}`,
+    }));
+    headSysRecords.push({
+      step_index: 12,
+      source: 'USER',
+      type: 'USER_INPUT',
+      created_at: '2026-12-01T10:02:30Z',
+      content: '<USER_REQUEST>\nReal user message in tail after 64KiB system banner\n</USER_REQUEST>',
+    });
+    const tailUserFile = writeConversationLog(brainDir, 'conv-tail-user', 'transcript_full.jsonl', headSysRecords).filePath;
+
+    const plannerOnlyFile = writeConversationLog(brainDir, 'conv-planner-only', 'transcript_full.jsonl', [
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T10:03:00Z',
+        content: 'Synthetic planner-only session stays visible by default.',
+      },
+    ]).filePath;
+
+    // SYSTEM_MESSAGE head (>64 KiB) + USER_INPUT in middle + PLANNER_RESPONSE tail (>16 KiB) MUST stay visible!
+    const middleUserRecords = [
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        step_index: idx,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        created_at: '2026-12-01T10:03:10Z',
+        content: `Middle-scan head system block ${idx} ${'h'.repeat(6200)}`,
+      })),
+      {
+        step_index: 12,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T10:03:20Z',
+        content: '<USER_REQUEST>\nMIDDLE_USER_NEEDLE session question between head and tail\n</USER_REQUEST>',
+      },
+      ...Array.from({ length: 6 }, (_, idx) => ({
+        step_index: 13 + idx,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T10:03:30Z',
+        content: `Middle-scan tail planner response ${idx} ${'t'.repeat(3500)}`,
+      })),
+    ];
+    const middleUserFile = writeConversationLog(brainDir, 'conv-middle-user', 'transcript_full.jsonl', middleUserRecords).filePath;
+
+    // Oversized >64 KiB first line with USER_INPUT in tail MUST still preserve line-1 started_at and workspaces!
+    const bigHeadTailUser =
+      `${JSON.stringify({
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        created_at: '2025-11-11T08:09:10Z',
+        workspaces: ['/srv/projects/line-one-workspace'],
+        content: `Giant initial banner ${'b'.repeat(70000)}`,
+      })}\n`
+      + `${JSON.stringify({
+        step_index: 1,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2025-11-11T08:10:00Z',
+        content: '<USER_REQUEST>Tail user prompt after giant first line</USER_REQUEST>',
+      })}\n`;
+    const bigHeadTailFile = writeConversationLog(brainDir, 'conv-big-head-tail-user', 'transcript_full.jsonl', bigHeadTailUser).filePath;
+
+    // P1-1: Long >64 KiB middle USER_INPUT whose content precedes "type":"USER_INPUT" must fail open even on exact 64 KiB prefix
+    const longMiddleTypeLastRecords = [
+      {
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        created_at: '2026-12-01T10:03:40Z',
+        content: `Long middle head system ${'h'.repeat(70000)}`,
+      },
+      {
+        step_index: 1,
+        content: `MIDDLE_LONG_CONTENT_FIRST_NEEDLE ${'m'.repeat(180000)}`,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T10:03:50Z',
+      },
+      ...Array.from({ length: 6 }, (_, idx) => ({
+        step_index: 2 + idx,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T10:04:00Z',
+        content: `Long middle tail planner ${idx} ${'t'.repeat(3500)}`,
+      })),
+    ];
+    const longMiddleTypeLastFile = writeConversationLog(
+      brainDir,
+      'conv-middle-long-content-first',
+      'transcript_full.jsonl',
+      longMiddleTypeLastRecords
+    ).filePath;
+
+    const baseSec = Math.floor(Date.now() / 1000) - 200;
+    utimesSync(mainFile, baseSec + 10, baseSec + 10);
+    utimesSync(explicitPluginFile, baseSec + 20, baseSec + 20);
+    utimesSync(subagentFile, baseSec + 30, baseSec + 30);
+    utimesSync(bigSubagentFile, baseSec + 32, baseSec + 32);
+    utimesSync(tailUserFile, baseSec + 35, baseSec + 35);
+    utimesSync(plannerOnlyFile, baseSec + 40, baseSec + 40);
+    utimesSync(middleUserFile, baseSec + 45, baseSec + 45);
+    utimesSync(longMiddleTypeLastFile, baseSec + 47, baseSec + 47);
+    utimesSync(bigHeadTailFile, baseSec + 50, baseSec + 50);
+
+    const defaultListed = listRecentSessions({ limit: 15 }, envOpts);
+    assert.deepEqual(
+      defaultListed.sessions.map(s => s.conversation_id),
+      [
+        'conv-big-head-tail-user',
+        'conv-middle-long-content-first',
+        'conv-middle-user',
+        'conv-planner-only',
+        'conv-tail-user',
+        'conv-explicit-plugin',
+        'conv-main-user',
+      ],
+    );
+    const longMiddleCross = searchAcrossSessions('MIDDLE_LONG_CONTENT_FIRST_NEEDLE', { max_sessions: 10 }, envOpts);
+    assert.equal(longMiddleCross.totalMatches, 1);
+    assert.equal(longMiddleCross.hits[0].conversation_id, 'conv-middle-long-content-first');
+    const middleEntry = defaultListed.sessions.find(s => s.conversation_id === 'conv-middle-user');
+    assert.ok(middleEntry.first_prompt.includes('MIDDLE_USER_NEEDLE'));
+    assert.equal(Object.hasOwn(middleEntry, 'is_subagent'), false);
+
+    const bigHeadEntry = defaultListed.sessions.find(s => s.conversation_id === 'conv-big-head-tail-user');
+    assert.equal(bigHeadEntry.started_at, '2025-11-11T08:09:10Z');
+    assert.deepEqual(bigHeadEntry.workspaces, ['/srv/projects/line-one-workspace']);
+    assert.ok(bigHeadEntry.first_prompt.includes('Tail user prompt after giant first line'));
+
+    // Cross-session "*" search ALSO sees conv-middle-user
+    const middleCross = searchAcrossSessions('MIDDLE_USER_NEEDLE', { max_sessions: 10 }, envOpts);
+    assert.equal(middleCross.totalMatches, 1);
+    assert.equal(middleCross.hits[0].conversation_id, 'conv-middle-user');
+    const mainEntry = defaultListed.sessions.find(s => s.conversation_id === 'conv-main-user');
+    assert.deepEqual(mainEntry.workspaces, [realProject]);
+    assert.equal(Object.hasOwn(mainEntry, 'is_subagent'), false);
+
+    const explicitEntry = defaultListed.sessions.find(s => s.conversation_id === 'conv-explicit-plugin');
+    assert.equal(explicitEntry.workspaces.includes('.agents/skills/tool'), false);
+    assert.equal(explicitEntry.workspaces.includes('.gemini/cache/abc'), false);
+    assert.equal(explicitEntry.workspaces.includes('/srv/injected-fake'), false);
+    assert.equal(explicitEntry.workspaces.includes(pluginSrcExplicit), true);
+
+    const tailUserEntry = defaultListed.sessions.find(s => s.conversation_id === 'conv-tail-user');
+    assert.ok(tailUserEntry.first_prompt.includes('Real user message in tail'));
+
+    // include_subagents: true surfaces both normal and >64KiB first-line subagents tagged is_subagent: true
+    const withSubagents = listRecentSessions({ limit: 10, include_subagents: true }, envOpts);
+    assert.equal(withSubagents.sessions.find(s => s.conversation_id === 'conv-subagent-worker')?.is_subagent, true);
+    assert.equal(withSubagents.sessions.find(s => s.conversation_id === 'conv-big-subagent')?.is_subagent, true);
+
+    // Cross-session search skips promptless SYSTEM_MESSAGE subagent sessions
+    const crossRes = searchAcrossSessions('SUBAGENT_CROSS_NEEDLE', { max_sessions: 10 }, envOpts);
+    assert.deepEqual(crossRes.hits.map(h => h.conversation_id), ['conv-main-user']);
+
+    // Fit budget for sessions preserves primary workspaces instead of clearing all workspaces to []
+    const paddedSessions = Array.from({ length: 25 }, (_, i) => ({
+      conversation_id: `conv-pad-${i}`,
+      updated_at: '2026-12-01T10:00:00Z',
+      started_at: '2026-12-01T09:00:00Z',
+      approx_steps: 10,
+      size_bytes: 1000,
+      first_prompt: `中文提示词填充详情内容标题 ${i} `.repeat(8),
+      workspaces: [`/srv/projects/primary-app-${i}`, `/srv/projects/secondary-app-${i}`],
+    }));
+    const packedSessions = fitPayloadToByteLimit(
+      { ok: true, sessions: paddedSessions, total_scanned: 25, partial: false },
+      MAX_RESPONSE_BYTES,
+    );
+    assert.ok(Buffer.byteLength(packedSessions.text, 'utf8') <= MAX_RESPONSE_BYTES);
+    assert.ok(packedSessions.payload.sessions.length >= 1);
+    for (const s of packedSessions.payload.sessions) {
+      assert.equal(s.workspaces.length, 1, `Expected primary workspace preserved on ${s.conversation_id}`);
+      assert.match(s.workspaces[0], /^\/srv\/projects\/primary-app-/);
+    }
+
+    // Binary search text packer utilizes >3600 bytes on large Chinese read_steps without wasting 0.65x chunks
+    const packedSteps = fitPayloadToByteLimit(
+      {
+        ok: true,
+        found: true,
+        conversationId: 'conv-pack',
+        startStep: 0,
+        endStep: 2,
+        totalSteps: 3,
+        maxStepIndex: 2,
+        maxChars: 3800,
+        truncated: false,
+        steps: [0, 1, 2].map(idx => ({
+          step_index: idx,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-01T10:00:00Z',
+          chars: 1200,
+          content: `第${idx}步中文内容预算填充详情`.repeat(80),
+          files: [],
+          truncated: false,
+        })),
+      },
+      MAX_RESPONSE_BYTES,
+    );
+    const packedBytes = Buffer.byteLength(packedSteps.text, 'utf8');
+    assert.ok(packedBytes <= MAX_RESPONSE_BYTES);
+    assert.ok(packedBytes >= 3600, `Expected binary-search packer to use >= 3600 bytes, got ${packedBytes}`);
+    assert.equal(packedSteps.payload.steps.length, 3);
+  });
+
+  it('relaxes multi-branch multi-unit queries and removes punctuated/bare stopwords cleanly', (t) => {
+    const multiRelax = buildRelaxedQueryPlan(parseSearchQueryPlan('the foo bar OR baz qux'));
+    assert.equal(multiRelax.canRelax, true);
+    assert.deepEqual(multiRelax.branches.map(b => b.rawBranch), ['foo', 'bar', 'baz', 'qux']);
+
+    assert.equal(buildRelaxedQueryPlan(parseSearchQueryPlan('foo OR bar')).canRelax, false);
+    assert.equal(buildRelaxedQueryPlan(parseSearchQueryPlan('Foo foo')).canRelax, false);
+
+    const stopwordOnlySingle = buildRelaxedQueryPlan(parseSearchQueryPlan('the foo'));
+    assert.equal(stopwordOnlySingle.canRelax, true);
+    assert.deepEqual(stopwordOnlySingle.branches.map(b => b.rawBranch), ['foo']);
+
+    // Punctuated stopword like "the, uniquezz" must still detect "the" and keep only "uniquezz"
+    const punctStopword = buildRelaxedQueryPlan(parseSearchQueryPlan('the, uniquezz'));
+    assert.equal(punctStopword.canRelax, true);
+    assert.equal(punctStopword.truncated, false);
+    assert.deepEqual(punctStopword.branches.map(b => b.rawBranch), ['uniquezz']);
+
+    // >8 unique relaxed terms sets truncated: true and propagates branches_truncated: true in single & cross search
+    const over8Relax = buildRelaxedQueryPlan(parseSearchQueryPlan('r1tok r2tok r3tok r4tok r5tok r6tok r7tok r8tok r9tok'));
+    assert.equal(over8Relax.canRelax, true);
+    assert.equal(over8Relax.truncated, true);
+    assert.equal(over8Relax.branches.length, 8);
+
+    const { brainDir: rBrain, envOpts: rEnv } = makeSandbox(t, 'agy-ts-relax-trunc-');
+    writeConversationLog(rBrain, 'conv-relax-trunc', 'transcript_full.jsonl', [
+      { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:00:00Z', content: 'Contains r1tok only' },
+    ]);
+    const singleTrunc = searchTranscript('conv-relax-trunc', 'r1tok r2tok r3tok r4tok r5tok r6tok r7tok r8tok r9tok', {}, rEnv);
+    assert.equal(singleTrunc.match_mode, 'relaxed');
+    assert.equal(singleTrunc.branches_truncated, true);
+    const crossTrunc = searchAcrossSessions('r1tok r2tok r3tok r4tok r5tok r6tok r7tok r8tok r9tok', {}, rEnv);
+    assert.equal(crossTrunc.match_mode, 'relaxed');
+    assert.equal(crossTrunc.branches_truncated, true);
+
+    // Reclaims spare bytes on non-session responses even after Phase 5 slices tail rows
+    const postSlicePack = fitPayloadToByteLimit(
+      {
+        ok: true,
+        found: true,
+        conversationId: 'conv-sparse',
+        startStep: 0,
+        endStep: 29,
+        totalSteps: 30,
+        maxStepIndex: 29,
+        maxChars: 3800,
+        truncated: false,
+        steps: Array.from({ length: 30 }, (_, idx) => ({
+          step_index: idx,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-01T10:00:00Z',
+          chars: idx === 0 ? 1500 : 80,
+          content: idx === 0 ? 'SPARSE_FIRST_LONG_CONTENT_'.repeat(30) : `short step ${idx} body`,
+          files: [],
+          truncated: false,
+        })),
+      },
+      MAX_RESPONSE_BYTES,
+    );
+    const postSliceBytes = Buffer.byteLength(postSlicePack.text, 'utf8');
+    assert.ok(postSliceBytes <= MAX_RESPONSE_BYTES);
+    assert.ok(postSliceBytes >= 3800, `Expected post-slice reclaim >= 3800B, got ${postSliceBytes}`);
   });
 });

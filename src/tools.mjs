@@ -235,6 +235,12 @@ export const TOOL_DEFINITIONS = [
           default: false,
           description: 'Include sessions with zero detected steps and no prompt.',
         },
+        include_subagents: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Include promptless internal subagent/swarm sessions that start with SYSTEM_MESSAGE when true.',
+        },
       },
       required: [],
       additionalProperties: false,
@@ -282,6 +288,7 @@ const ALLOWED_KEYS = {
     'query',
     'workspace',
     'include_empty',
+    'include_subagents',
   ]),
 };
 
@@ -370,17 +377,6 @@ function getListFieldAndTextKey(obj) {
   if (Array.isArray(obj.entries)) return { listKey: 'entries', textKey: 'summary' };
   if (Array.isArray(obj.sessions)) return { listKey: 'sessions', textKey: 'first_prompt' };
   return { listKey: null, textKey: null };
-}
-
-function shrinkItemsTextToMaxLen(list, textKey, listKey, maxLen) {
-  for (const item of list) {
-    if (typeof item?.[textKey] === 'string' && item[textKey].length > maxLen) {
-      item[textKey] = clipChars(item[textKey], maxLen);
-      if (listKey === 'steps') {
-        item.truncated = true;
-      }
-    }
-  }
 }
 
 function capFilesArrays(list, maxFiles = 5, maxPathChars = 96) {
@@ -477,65 +473,152 @@ export function fitPayloadToByteLimit(payload, maxBytes = MAX_RESPONSE_BYTES) {
     }
   };
 
-  let maxTextLen = list.reduce(
-    (max, item) => Math.max(max, typeof item?.[textKey] === 'string' ? item[textKey].length : 0),
-    0
-  );
+  const origTexts = list.map((item) => (typeof item?.[textKey] === 'string' ? item[textKey] : null));
+  const origTruncated = list.map((item) => Boolean(item?.truncated));
+  const maxTextLen = origTexts.reduce((max, t) => Math.max(max, t ? t.length : 0), 0);
 
-  // Phase 1: Gently shrink text fields down to 120 chars before touching secondary arrays.
-  while (Buffer.byteLength(JSON.stringify(obj), 'utf8') > maxBytes && maxTextLen > 120) {
-    maxTextLen = Math.max(120, Math.floor(maxTextLen * 0.65));
-    shrinkItemsTextToMaxLen(list, textKey, listKey, maxTextLen);
-  }
+  const fitsBudget = () => Buffer.byteLength(JSON.stringify(obj), 'utf8') <= maxBytes;
 
-  // Phase 2: Cap files/workspaces arrays and expanded_terms before shrinking text below 120 chars.
-  if (Buffer.byteLength(JSON.stringify(obj), 'utf8') > maxBytes) {
-    capFilesArrays(list, 5, 96);
-    capWorkspacesArrays(list, 2, 80);
-    capExpandedTerms(obj, 8, 48);
-  }
-
-  // Phase 3: Shrink text fields further from 120 down to 48 chars if still over limit.
-  while (Buffer.byteLength(JSON.stringify(obj), 'utf8') > maxBytes && maxTextLen > 48) {
-    maxTextLen = Math.max(48, Math.floor(maxTextLen * 0.65));
-    shrinkItemsTextToMaxLen(list, textKey, listKey, maxTextLen);
-  }
-
-  // Phase 4: Clear secondary metadata arrays (files, workspaces, expanded_terms) before dropping items.
-  if (Buffer.byteLength(JSON.stringify(obj), 'utf8') > maxBytes) {
-    for (const item of list) {
-      if (Array.isArray(item?.files) && item.files.length > 0) {
-        item.files = [];
-      }
-      if (Array.isArray(item?.workspaces) && item.workspaces.length > 0) {
-        item.workspaces = [];
+  const setAllItemsTextMaxLen = (cap) => {
+    const activeList = obj[listKey];
+    for (let i = 0; i < activeList.length; i += 1) {
+      const orig = origTexts[i];
+      if (orig === null) continue;
+      if (orig.length > cap) {
+        activeList[i][textKey] = clipChars(orig, cap);
+        if (listKey === 'steps') {
+          activeList[i].truncated = true;
+        }
+      } else {
+        activeList[i][textKey] = orig;
+        if (listKey === 'steps') {
+          activeList[i].truncated = origTruncated[i];
+        }
       }
     }
-    if (Array.isArray(obj.expanded_terms)) {
-      delete obj.expanded_terms;
-    }
-  }
+  };
 
-  // Phase 5: Binary-search the longest prefix of items that fits (O(log N)).
-  if (Buffer.byteLength(JSON.stringify(obj), 'utf8') > maxBytes && list.length > 1) {
-    let lo = 1;
-    let hi = list.length;
-    let best = 1;
+  const binarySearchTextMaxLen = (minLen, upperLen) => {
+    const effectiveUpper = Math.max(0, upperLen);
+    if (effectiveUpper <= minLen) {
+      setAllItemsTextMaxLen(effectiveUpper);
+      return fitsBudget();
+    }
+    setAllItemsTextMaxLen(minLen);
+    if (!fitsBudget()) {
+      return false;
+    }
+    let lo = minLen;
+    let hi = effectiveUpper;
+    let best = minLen;
     while (lo <= hi) {
       const mid = Math.floor((lo + hi) / 2);
-      applySlicedList(mid);
-      if (Buffer.byteLength(JSON.stringify(obj), 'utf8') <= maxBytes) {
+      setAllItemsTextMaxLen(mid);
+      if (fitsBudget()) {
         best = mid;
         lo = mid + 1;
       } else {
         hi = mid - 1;
       }
     }
-    applySlicedList(best);
+    setAllItemsTextMaxLen(best);
+    return true;
+  };
+
+  if (listKey === 'sessions') {
+    // Phase 1: Binary-search first_prompt cap down to 100 chars while keeping workspaces intact.
+    if (!binarySearchTextMaxLen(100, maxTextLen)) {
+      // Phase 2: Cap workspaces to 2 entries (80 chars) and reclaim text bytes if that fits.
+      capWorkspacesArrays(list, 2, 80);
+      if (fitsBudget()) {
+        binarySearchTextMaxLen(100, maxTextLen);
+      } else {
+        // Phase 3: Binary-search first_prompt cap from 100 down to 64 chars.
+        if (!binarySearchTextMaxLen(64, 100)) {
+          // Phase 4: Keep primary workspace (1 entry, 72 chars) on every session before dropping rows.
+          capWorkspacesArrays(list, 1, 72);
+          if (fitsBudget()) {
+            binarySearchTextMaxLen(64, 100);
+          }
+        }
+      }
+    }
+
+    // Phase 5: Binary-search longest session prefix keeping primary workspace intact.
+    if (!fitsBudget() && list.length > 1) {
+      let lo = 1;
+      let hi = list.length;
+      let best = 1;
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        applySlicedList(mid);
+        if (fitsBudget()) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      applySlicedList(best);
+      if (fitsBudget() && maxTextLen > 64) {
+        binarySearchTextMaxLen(64, maxTextLen);
+      }
+    }
+  } else {
+    // Phase 1: Binary-search item text down to 120 chars before touching secondary arrays.
+    if (!binarySearchTextMaxLen(120, maxTextLen)) {
+      // Phase 2: Cap files/workspaces arrays and expanded_terms, then reclaim text above 120 if possible.
+      capFilesArrays(list, 5, 96);
+      capWorkspacesArrays(list, 2, 80);
+      capExpandedTerms(obj, 8, 48);
+      if (fitsBudget()) {
+        binarySearchTextMaxLen(120, maxTextLen);
+      } else {
+        // Phase 3: Binary-search item text down to 48 chars.
+        if (!binarySearchTextMaxLen(48, 120)) {
+          // Phase 4: Clear secondary metadata arrays (files, workspaces, expanded_terms) before dropping items.
+          for (const item of list) {
+            if (Array.isArray(item?.files) && item.files.length > 0) {
+              item.files = [];
+            }
+            if (Array.isArray(item?.workspaces) && item.workspaces.length > 0) {
+              item.workspaces = [];
+            }
+          }
+          if (Array.isArray(obj.expanded_terms)) {
+            delete obj.expanded_terms;
+          }
+          if (fitsBudget()) {
+            binarySearchTextMaxLen(48, 120);
+          }
+        }
+      }
+    }
+
+    // Phase 5: Binary-search longest prefix of items that fits (O(log N)), then reclaim spare text bytes.
+    if (!fitsBudget() && list.length > 1) {
+      let lo = 1;
+      let hi = list.length;
+      let best = 1;
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        applySlicedList(mid);
+        if (fitsBudget()) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      applySlicedList(best);
+      if (fitsBudget() && maxTextLen > 48) {
+        binarySearchTextMaxLen(48, maxTextLen);
+      }
+    }
   }
 
   // Phase 6: If a single item still exceeds maxBytes (e.g. multi-byte CJK or escaped JSON), binary-search its text.
-  if (Buffer.byteLength(JSON.stringify(obj), 'utf8') > maxBytes && obj[listKey].length === 1) {
+  if (!fitsBudget() && obj[listKey].length === 1) {
     const item = obj[listKey][0];
     if (Array.isArray(item.files) && item.files.length > 0) {
       item.files = [];
@@ -564,7 +647,7 @@ export function fitPayloadToByteLimit(payload, maxBytes = MAX_RESPONSE_BYTES) {
     if (typeof item.conversation_id === 'string' && item.conversation_id.length > 128) {
       item.conversation_id = clipChars(item.conversation_id, 128);
     }
-    const fullItemText = typeof item[textKey] === 'string' ? item[textKey] : '';
+    const fullItemText = origTexts[0] ?? (typeof item[textKey] === 'string' ? item[textKey] : '');
     if (listKey === 'steps') {
       item.truncated = true;
     }
@@ -908,12 +991,18 @@ function validateAndRunListSessions(args, opts) {
   }
   const includeEmpty = args.include_empty === undefined ? false : args.include_empty;
 
+  if (args.include_subagents !== undefined && typeof args.include_subagents !== 'boolean') {
+    throw makeCodedError('include_subagents must be a boolean', 'INVALID_ARGUMENT');
+  }
+  const includeSubagents = args.include_subagents === undefined ? false : args.include_subagents;
+
   return listRecentSessions(
     {
       limit,
       ...(args.query !== undefined ? { query: args.query } : {}),
       ...(args.workspace !== undefined ? { workspace: args.workspace } : {}),
       include_empty: includeEmpty,
+      include_subagents: includeSubagents,
     },
     opts,
   );

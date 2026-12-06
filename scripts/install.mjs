@@ -100,8 +100,9 @@ export function checkNodeEnvironment(opts = {}) {
       let db = null;
       try {
         db = new DatabaseSync(':memory:');
-        db.exec('CREATE VIRTUAL TABLE __fts5_probe USING fts5(content);');
-        db.exec("INSERT INTO __fts5_probe(content) VALUES ('fts5 ok');");
+        db.exec("CREATE VIRTUAL TABLE __fts5_probe USING fts5(content, tokenize='unicode61', content='', contentless_delete=1);");
+        db.exec("INSERT INTO __fts5_probe(rowid, content) VALUES (1, 'fts5 ok');");
+        db.exec('DELETE FROM __fts5_probe WHERE rowid = 1;');
         fts5Supported = true;
       } catch (err) {
         errors.push(`SQLite FTS5 support is required in node:sqlite (${err?.message || err}).`);
@@ -428,6 +429,7 @@ const REQUIRED_SRC_MODULES = Object.freeze([
   'extractor.mjs',
   'synonyms.mjs',
   'sessions.mjs',
+  'cache-gc.mjs',
   'store.mjs',
   'tools.mjs',
   'mcp-server.mjs',

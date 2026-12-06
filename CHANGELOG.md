@@ -4,6 +4,28 @@ All notable changes to `agy-transcript-search` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-06
+
+### Added
+
+- **Automatic LRU Cache Garbage Collector (`src/cache-gc.mjs`)**:
+  - Added `pruneCacheDir()`, `maybePruneCacheDir()`, `touchCacheDbLru()`, and `resolveCachePruneLimits()` with defaults of `256 MiB` (`AGY_TRANSCRIPT_CACHE_MAX_MB`) and `100` DB files (`AGY_TRANSCRIPT_CACHE_MAX_FILES`), throttled to `5 minutes` per cache dir (plus 60s warm-hit `utimesSync` recency updates on cache `.sqlite` files only), bounded by active deadlines, protecting all DBs synced in the same `searchAcrossSessions()` request (`protectedDbPaths`), scanning stat-only (`mtimeNs`) first and lazily verifying plugin ownership (`meta`/`steps` schemas, `cjk_bigrams` FTS5 table, valid `schema_version`/`source_file`/`plugin_id`), switching to `PRAGMA locking_mode=EXCLUSIVE` + `PRAGMA journal_mode=DELETE` and `BEGIN EXCLUSIVE` to reject active WAL readers and writers before unlinking down to `85%` of limits while ignoring foreign/busy SQLite DBs and symlinks and enforcing `assertCacheOutsideBrainDir()`.
+- **Subagent Filtering & Promptless Noise Hygiene (`src/sessions.mjs`, `src/tools.mjs`, `src/extractor.mjs`)**:
+  - Added `include_subagents` (default `false`) to `transcript_list_sessions` and `searchAcrossSessions()` to exclude confirmed promptless internal subagent/swarm sessions starting with `SYSTEM_MESSAGE` (scanning `tailRecords`, `> 64 KiB` first-line partial metadata, and up to `2 MiB` bounded middle slices, failing open on cap/deadline) while keeping `PLANNER_RESPONSE`-only sessions intact; bumped `MAX_SESSIONS_SCAN` from `80` to `120`.
+  - Extended `cleanUserPromptText()`, `extractReferencedFiles()`, and `extractMetadataHeaderWorkspaces()` to handle `<USER_SETTINGS_CHANGE>`, nested `<SYSTEM_MESSAGE>`, balanced/sibling `<USER_REQUEST>` blocks, and harness-injected `The following is a <SYSTEM_MESSAGE> not actually sent by the user. ... <SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` blocks cleanly.
+  - Filtered home `.agents/skills`, `.gemini/cache`, `.gemini/config/skills`, `.gemini/config/plugins/*/skills` (including relative explicit paths), and inferred `.gemini/config/{plugins,rules}` from `workspaces`, trimmed intra-project `.agents`/`.venv` subpaths back to project root, and deprioritized bare home directories when deeper project paths exist.
+
+### Changed
+
+- **Schema v5 Contentless FTS5 Storage & Adaptive `CROSS JOIN` Query Plan (`src/store.mjs`)**:
+  - Bumped `SCHEMA_VERSION` to `'5'`, switched `steps_fts` to `content='', contentless_delete=1`, stored `NULL` in `steps.fts_text` when identical to `raw_text` (preserving `''` when boilerplate-only and projecting `COALESCE(s.fts_text, s.raw_text)` in SQL), and ran `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` once full rebuilds (or resumed `vacuum_pending` partial rebuilds) finish so fresh and upgraded caches reclaim free pages cleanly.
+  - Fixed SQLite query-plan inversion via `steps_fts CROSS JOIN steps s ON s.step_index = steps_fts.rowid` for wide/full-conversation queries while preserving indexed `JOIN` for narrow `after_step`/`before_step` ranges (`<= 1000` steps), and eliminated redundant per-branch `step_index` queries when all branch rows are already fetched.
+- **Exact Binary-Search 4KB Packing & Multi-Branch Relaxation (`src/tools.mjs`, `src/tokenizer.mjs`)**:
+  - Upgraded `fitPayloadToByteLimit()` with snapshot-based binary search (`binarySearchTextMaxLen`), reclaiming remaining bytes after Phase 5 item slicing and preserving primary `workspaces` on `sessions`.
+  - Enhanced `buildRelaxedQueryPlan()` to flatten multi-unit `OR` queries as well as single-branch queries, deduplicate case-insensitively across outer punctuation, filter common EN/CJK stopwords when non-stopword units remain, and propagate `branches_truncated: true` when relaxed branches exceed 8.
+- **Release Alignment (`package.json`, `plugin.json`, `src/mcp-server.mjs`, `scripts/install.mjs`, `.github/workflows/ci.yml`, docs)**:
+  - Bumped version to `1.2.0`, probed `content='', contentless_delete=1` in `scripts/install.mjs`, added `src/cache-gc.mjs` + Node `22.13.0` floor job in CI, and updated `README.md`, `README_EN.md`, and `SECURITY.md`.
+
 ## [1.1.0] - 2026-12-06
 
 ### Added

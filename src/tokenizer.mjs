@@ -9,6 +9,10 @@ const HAS_CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p
 const HAS_WORD_CHAR_RE = /[\p{L}\p{N}]/u;
 const OUTER_UNICODE_PUNCT_RE = /^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu;
 const MAX_QUERY_BRANCHES = 8;
+const RELAX_STOPWORDS = new Set([
+  'a', 'an', 'the', 'to', 'of', 'in', 'on', 'for', 'is', 'are', 'be', 'and', 'or', 'by', 'at', 'as', 'it',
+  '的', '了', '在', '是', '和',
+]);
 const MAX_SAFE_REGEX_LEN = 200;
 const MAX_REGEX_QUANT_MIN = 50;
 const MAX_REGEX_QUANT_MAX = 100;
@@ -698,66 +702,104 @@ export function buildExpandedQueryPlan(basePlan) {
   };
 }
 
-/**
- * Relax a single-branch multi-unit AND query into up to 8 individual OR branches
- * (one searchable unit per branch) for Stage 3 fallback search.
- */
-export function buildRelaxedQueryPlan(basePlan) {
-  if (
-    !basePlan
-    || !Array.isArray(basePlan.branches)
-    || basePlan.isMultiBranch
-    || basePlan.branches.length !== 1
-  ) {
-    return { canRelax: false, branches: [], highlightTerms: [] };
-  }
-
-  const baseBranch = basePlan.branches[0];
-  if (!baseBranch || baseBranch.isEmpty || !baseBranch.hasTokens) {
-    return { canRelax: false, branches: [], highlightTerms: [] };
-  }
-
-  const units = extractOrderedUnits(baseBranch.rawBranch);
-  if (units.length < 2) {
-    return { canRelax: false, branches: [], highlightTerms: [] };
-  }
-
-  const cappedUnits = units.slice(0, MAX_QUERY_BRANCHES);
-  const branches = cappedUnits.map((unit) => {
-    if (unit.kind === 'cjkRun') {
-      const chars = Array.from(unit.value);
-      return {
-        rawBranch: unit.value,
-        ftsMatch: buildCjkFtsClause(unit.value),
-        singleCjkChars: [],
-        cjkRuns: chars.length >= 3 ? [unit.value] : [],
-        terms: [],
-        isEmpty: false,
-        hasTokens: true,
-      };
-    }
-    if (unit.kind === 'singleCjk') {
-      return {
-        rawBranch: unit.value,
-        ftsMatch: null,
-        singleCjkChars: [unit.value],
-        cjkRuns: [],
-        terms: [],
-        isEmpty: false,
-        hasTokens: true,
-      };
-    }
+function unitToRelaxedBranch(unit) {
+  if (unit.kind === 'cjkRun') {
+    const chars = Array.from(unit.value);
     return {
       rawBranch: unit.value,
-      ftsMatch: buildLatinFtsClause(unit.value),
+      ftsMatch: buildCjkFtsClause(unit.value),
       singleCjkChars: [],
-      cjkRuns: [],
-      terms: [unit.value],
+      cjkRuns: chars.length >= 3 ? [unit.value] : [],
+      terms: [],
       isEmpty: false,
       hasTokens: true,
     };
-  });
+  }
+  if (unit.kind === 'singleCjk') {
+    return {
+      rawBranch: unit.value,
+      ftsMatch: null,
+      singleCjkChars: [unit.value],
+      cjkRuns: [],
+      terms: [],
+      isEmpty: false,
+      hasTokens: true,
+    };
+  }
+  return {
+    rawBranch: unit.value,
+    ftsMatch: buildLatinFtsClause(unit.value),
+    singleCjkChars: [],
+    cjkRuns: [],
+    terms: [unit.value],
+    isEmpty: false,
+    hasTokens: true,
+  };
+}
 
+/**
+ * Relax multi-unit single-branch OR multi-branch queries into up to 8 deduplicated
+ * individual unit branches (filtering common stopwords when non-stopwords remain).
+ */
+export function buildRelaxedQueryPlan(basePlan) {
+  if (!basePlan || !Array.isArray(basePlan.branches) || basePlan.branches.length === 0) {
+    return { canRelax: false, branches: [], highlightTerms: [], truncated: false };
+  }
+
+  const activeBranches = basePlan.branches.filter((b) => b && !b.isEmpty && b.hasTokens);
+  if (activeBranches.length === 0) {
+    return { canRelax: false, branches: [], highlightTerms: [], truncated: false };
+  }
+
+  const branchUnitLists = activeBranches.map((b) => extractOrderedUnits(b.rawBranch));
+  const hasMultiUnitBranch = branchUnitLists.some((units) => units.length >= 2);
+  if (!hasMultiUnitBranch) {
+    return { canRelax: false, branches: [], highlightTerms: [], truncated: false };
+  }
+
+  const originalSingleUnitKeys = new Set();
+  for (const units of branchUnitLists) {
+    if (units.length === 1) {
+      const cleanKey = units[0].value.replace(OUTER_UNICODE_PUNCT_RE, '').toLowerCase();
+      if (cleanKey) {
+        originalSingleUnitKeys.add(cleanKey);
+      }
+    }
+  }
+
+  const dedupedUnits = [];
+  const seenKeys = new Set();
+  for (const units of branchUnitLists) {
+    for (const unit of units) {
+      const key = unit.value.replace(OUTER_UNICODE_PUNCT_RE, '').toLowerCase();
+      if (!key) continue;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        dedupedUnits.push({ unit, cleanKey: key });
+      }
+    }
+  }
+
+  const nonStopwordPairs = dedupedUnits.filter(
+    ({ cleanKey }) => !RELAX_STOPWORDS.has(cleanKey)
+  );
+  const stopwordRemoved = nonStopwordPairs.length > 0 && nonStopwordPairs.length < dedupedUnits.length;
+  const selectedPairs = nonStopwordPairs.length > 0 ? nonStopwordPairs : dedupedUnits;
+  const truncated = selectedPairs.length > MAX_QUERY_BRANCHES;
+  const cappedPairs = selectedPairs.slice(0, MAX_QUERY_BRANCHES);
+
+  if (cappedPairs.length === 0) {
+    return { canRelax: false, branches: [], highlightTerms: [], truncated: false };
+  }
+
+  if (cappedPairs.length === 1) {
+    if (!stopwordRemoved || originalSingleUnitKeys.has(cappedPairs[0].cleanKey)) {
+      return { canRelax: false, branches: [], highlightTerms: [], truncated: false };
+    }
+  }
+
+  const cappedUnits = cappedPairs.map(({ unit }) => unit);
+  const branches = cappedUnits.map(unitToRelaxedBranch);
   const highlightTerms = extractHighlightTerms(
     cappedUnits.map((unit) => unit.value).join(' ')
   );
@@ -766,6 +808,7 @@ export function buildRelaxedQueryPlan(basePlan) {
     canRelax: true,
     branches,
     highlightTerms,
+    truncated,
   };
 }
 
