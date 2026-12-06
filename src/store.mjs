@@ -44,7 +44,7 @@ const JS_VERIFY_SCAN_LIMIT = 5000;
 const MULTI_BRANCH_STEP_LIMIT = 20000;
 const DEFAULT_REGEX_DEADLINE_MS = 250;
 const COLD_REGEX_SINGLE_DEADLINE_MS = 1500;
-const CROSS_SESSION_FTS_DEADLINE_MS = 3000;
+const CROSS_SESSION_FTS_DEADLINE_MS = 5000;
 const CROSS_SESSION_REGEX_DEADLINE_MS = 600;
 const COLD_REGEX_CROSS_DEADLINE_MS = 2000;
 const LARGE_COLD_SESSION_BYTES = 25 * 1024 * 1024;
@@ -2455,8 +2455,10 @@ export function searchAcrossSessions(query, options = {}, envOpts = {}) {
           if (!db) {
             db = new DatabaseSync(entry.sync.dbPath);
             entry.sync.db = db;
+            configureDbPragmas(db, clampBusyTimeoutMs(deadlineAt));
+          } else {
+            db.exec(`PRAGMA busy_timeout = ${clampBusyTimeoutMs(deadlineAt)};`);
           }
-          configureDbPragmas(db, clampBusyTimeoutMs(deadlineAt));
           const res = executeFtsPlanOnDb(db, plan, {
             role,
             includeSystem,

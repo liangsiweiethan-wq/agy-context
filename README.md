@@ -58,7 +58,7 @@
 
 ### 2. `transcript_search`
 
-在指定会话中检索（传入合法 `conversation_id`），或传入哨兵值 `"*"` 在最近多个会话中执行**跨会话检索**（全局严格执行 Stage 1 → Stage 2 → Stage 3，冷启动且 `> 25 MiB` 的超大未缓存文件自动跳过并计入 `skipped_large`，总限时 FTS `3000 ms` / Regex 热态 `600 ms`、首次冷启动 `2000 ms`）。
+在指定会话中检索（传入合法 `conversation_id`），或传入哨兵值 `"*"` 在最近多个会话中执行**跨会话检索**（全局严格执行 Stage 1 → Stage 2 → Stage 3，冷启动且 `> 25 MiB` 的超大未缓存文件自动跳过并计入 `skipped_large`，总限时 FTS `5000 ms` / Regex 热态 `600 ms`、首次冷启动 `2000 ms`）。
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|

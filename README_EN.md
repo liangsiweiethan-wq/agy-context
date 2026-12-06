@@ -58,7 +58,7 @@ List recent local Antigravity sessions sorted by modification time (`mtimeNs DES
 
 ### 2. `transcript_search`
 
-Search a single conversation transcript (valid `conversation_id`) or across recent sessions using sentinel `"*"` (enforcing global Stage 1 → Stage 2 → Stage 3 FTS staging, skipping uncached cold files `> 25 MiB` via `skipped_large`, and honoring `3000 ms` FTS / `600 ms` warm (`2000 ms` first-cold-worker) regex deadlines).
+Search a single conversation transcript (valid `conversation_id`) or across recent sessions using sentinel `"*"` (enforcing global Stage 1 → Stage 2 → Stage 3 FTS staging, skipping uncached cold files `> 25 MiB` via `skipped_large`, and honoring `5000 ms` FTS / `600 ms` warm (`2000 ms` first-cold-worker) regex deadlines).
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
