@@ -107,7 +107,7 @@ Inspect recent denoised conversation entries (user messages, referenced files, o
 
 ### Prerequisites
 
-1. **Node.js ≥ 22.16.0** (uses built-in unflagged `node:sqlite` `DatabaseSync` with FTS5; **zero external npm dependencies**).
+1. **Node.js ≥ 22.17.0** (uses built-in unflagged `node:sqlite` `DatabaseSync` with FTS5; **zero external npm dependencies**).
 2. Local Antigravity conversation logs under `~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/`.
 
 ### Local Paths Read & Written (Cross-Platform)
@@ -146,7 +146,7 @@ cd agy-transcript-search
 node scripts/install.mjs
 ```
 
-The installer checks Node.js ≥ 22.16.0 and `node:sqlite` FTS5 availability, stages runtime files into a temporary sibling directory, verifies `plugin.json`, `mcp_config.json` (all 4 `eager: true` tools), and all runtime modules, re-verifies target ownership around the swap, and atomically swaps into `~/.gemini/config/plugins/agy-transcript-search/` — verifying the installed target before deleting the backup and rolling back on failure (excluding `.git/`, `.github/`, `test/`, `scripts/`, `node_modules/`, symlinks, and any `.jsonl`/`.sqlite*`/`.db` artifacts). Supports `--target-dir <dir>` or `npm run install-plugin`.
+The installer checks Node.js ≥ 22.17.0 and `node:sqlite` FTS5 availability, stages runtime files into a temporary sibling directory, verifies `plugin.json`, `mcp_config.json` (all 4 `eager: true` tools), and all runtime modules, re-verifies target ownership around the swap, and atomically swaps into `~/.gemini/config/plugins/agy-transcript-search/` — verifying the installed target before deleting the backup and rolling back on failure (excluding `.git/`, `.github/`, `test/`, `scripts/`, `node_modules/`, symlinks, and any `.jsonl`/`.sqlite*`/`.db` artifacts). Supports `--target-dir <dir>` or `npm run install-plugin`.
 
 ### Verification Commands
 

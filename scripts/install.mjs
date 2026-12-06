@@ -74,9 +74,9 @@ export function checkNodeEnvironment(opts = {}) {
   const major = parts[0];
   const minor = parts[1];
 
-  if (!Number.isInteger(major) || !Number.isInteger(minor) || major < 22 || (major === 22 && minor < 16)) {
+  if (!Number.isInteger(major) || !Number.isInteger(minor) || major < 22 || (major === 22 && minor < 17)) {
     errors.push(
-      `Node.js >= 22.16.0 is required for unflagged built-in node:sqlite with FTS5 (detected: ${rawVersion || 'unknown'}).`,
+      `Node.js >= 22.17.0 is required for unflagged built-in node:sqlite with FTS5 (detected: ${rawVersion || 'unknown'}).`,
     );
   }
 
@@ -87,7 +87,7 @@ export function checkNodeEnvironment(opts = {}) {
       sqliteMod = require('node:sqlite');
     } catch (err) {
       errors.push(
-        `Built-in node:sqlite module is required (${err?.message || err}). Node.js >= 22.16.0 is required for unflagged built-in node:sqlite with FTS5.`,
+        `Built-in node:sqlite module is required (${err?.message || err}). Node.js >= 22.17.0 is required for unflagged built-in node:sqlite with FTS5.`,
       );
     }
   }
