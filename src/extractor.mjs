@@ -7,6 +7,22 @@ const STANDALONE_FILE_RE = /(?:^|[\s"'`(\[<,;=])([A-Za-z0-9][A-Za-z0-9._-]*\.(?:
 
 const MAX_FD_CHUNK_BYTES = 262144;
 
+const PROMPT_XML_TAGS = [
+  'ADDITIONAL_METADATA',
+  'USER_SETTINGS',
+  'CONTEXT_SUMMARY',
+  'USER_REQUEST',
+];
+
+const INJECTED_SYSTEM_PREAMBLE = 'The following system message was injected';
+
+const HARNESS_NOISE_MARKERS = [
+  '[AGY-CONTEXT-GUARD REHYDRATE',
+  '<CONTEXT_SUMMARY>',
+  '# Resuming from a compaction',
+  'The following is a <SYSTEM_MESSAGE>',
+];
+
 const SINGLE_PATH_KEYS = [
   'Path',
   'path',
@@ -52,13 +68,37 @@ function normalizeText(str) {
   return str.replace(/\r\n/g, '\n');
 }
 
+function safePrefixSlice(text, maxEnd) {
+  if (maxEnd <= 0) return '';
+  if (maxEnd >= text.length) return text;
+  let end = maxEnd;
+  const prev = text.charCodeAt(end - 1);
+  const next = text.charCodeAt(end);
+  if (prev >= 0xD800 && prev <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function safeSuffixSlice(text, maxTail) {
+  if (maxTail <= 0) return '';
+  if (maxTail >= text.length) return text;
+  let start = text.length - maxTail;
+  const prev = text.charCodeAt(start - 1);
+  const cur = text.charCodeAt(start);
+  if (prev >= 0xD800 && prev <= 0xDBFF && cur >= 0xDC00 && cur <= 0xDFFF) {
+    start += 1;
+  }
+  return text.slice(start);
+}
+
 function truncateCap(str, maxChars) {
   if (!str) return '';
   const text = normalizeText(str);
   if (text.length <= maxChars) return text;
   const suffix = '\n...[truncated]';
-  if (maxChars <= suffix.length) return text.slice(0, maxChars);
-  return text.slice(0, maxChars - suffix.length) + suffix;
+  if (maxChars <= suffix.length) return safePrefixSlice(text, maxChars);
+  return safePrefixSlice(text, maxChars - suffix.length) + suffix;
 }
 
 function truncateHeadTail(str, maxChars = 2500, headChars = 1600, tailChars = 800) {
@@ -68,7 +108,7 @@ function truncateHeadTail(str, maxChars = 2500, headChars = 1600, tailChars = 80
   const sep = '\n...\n';
   const safeHead = Math.min(headChars, Math.max(0, maxChars - sep.length));
   const safeTail = Math.min(tailChars, Math.max(0, maxChars - sep.length - safeHead));
-  return text.slice(0, safeHead) + sep + (safeTail > 0 ? text.slice(-safeTail) : '');
+  return safePrefixSlice(text, safeHead) + sep + safeSuffixSlice(text, safeTail);
 }
 
 function addCandidatePath(targetSet, rawPath) {
@@ -165,7 +205,7 @@ function makePreviewText(rawText, maxLen = 240) {
   if (!rawText) return '';
   const collapsed = rawText.replace(/\s+/g, ' ').trim();
   if (collapsed.length <= maxLen) return collapsed;
-  return `${collapsed.slice(0, maxLen - 3).trimEnd()}...`;
+  return `${safePrefixSlice(collapsed, maxLen - 3).trimEnd()}...`;
 }
 
 /**
@@ -246,7 +286,192 @@ function capMetaField(value, maxChars = 64) {
   const raw = getStringField(value);
   if (!raw) return '';
   const singleLine = raw.replace(/[\r\n\0]+/g, ' ').trim();
-  return singleLine.length <= maxChars ? singleLine : singleLine.slice(0, maxChars);
+  return singleLine.length <= maxChars ? singleLine : safePrefixSlice(singleLine, maxChars);
+}
+
+function findOpenTag(text, tagName, fromIndex) {
+  const needle = `<${tagName}`;
+  let pos = fromIndex;
+  while (pos < text.length) {
+    const idx = text.indexOf(needle, pos);
+    if (idx === -1) return null;
+    const afterName = idx + needle.length;
+    if (afterName >= text.length) return null;
+    const nextCh = text[afterName];
+    if (nextCh === '>') {
+      return { start: idx, end: afterName + 1 };
+    }
+    if (nextCh === ' ' || nextCh === '\t') {
+      const limit = Math.min(text.length, afterName + 256);
+      for (let i = afterName + 1; i < limit; i += 1) {
+        const ch = text[i];
+        if (ch === '>') {
+          return { start: idx, end: i + 1 };
+        }
+        if (ch === '<' || ch === '\n' || ch === '\r') {
+          break;
+        }
+      }
+    }
+    pos = afterName;
+  }
+  return null;
+}
+
+function matchCloseTagAt(text, idx, needleLen) {
+  const afterName = idx + needleLen;
+  if (afterName >= text.length) return null;
+  let i = afterName;
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t') && i - afterName < 32) {
+    i += 1;
+  }
+  return i < text.length && text[i] === '>' ? { start: idx, end: i + 1 } : null;
+}
+
+function findCloseTag(text, tagName, fromIndex) {
+  const needle = `</${tagName}`;
+  let pos = fromIndex;
+  while (pos < text.length) {
+    const idx = text.indexOf(needle, pos);
+    if (idx === -1) return null;
+    const matched = matchCloseTagAt(text, idx, needle.length);
+    if (matched) return matched;
+    pos = idx + needle.length;
+  }
+  return null;
+}
+
+function findLastCloseTag(text, tagName, fromIndex) {
+  const needle = `</${tagName}`;
+  let searchEnd = text.length;
+  while (searchEnd > fromIndex) {
+    const idx = text.lastIndexOf(needle, searchEnd - 1);
+    if (idx < fromIndex) return null;
+    const matched = matchCloseTagAt(text, idx, needle.length);
+    if (matched) return matched;
+    searchEnd = idx;
+  }
+  return null;
+}
+
+function pushNonEmptyChunk(chunks, str, state) {
+  if (!str) return;
+  chunks.push(str);
+  if (!state.hasNonWhitespace && str.trim() !== '') {
+    state.hasNonWhitespace = true;
+  }
+}
+
+/**
+ * Strip outer boilerplate Antigravity XML blocks from USER_INPUT text, unwrap
+ * <USER_REQUEST> tags (preserving any literal XML tags pasted inside), and
+ * normalize excessive blank lines while preserving readable breaks.
+ */
+export function cleanUserPromptText(text) {
+  if (typeof text !== 'string' || !text) return '';
+
+  const normalized = normalizeText(text);
+  const disabled = Object.create(null);
+  const cachedOpen = Object.create(null);
+  const chunks = [];
+  const state = { hasNonWhitespace: false };
+  let cursor = 0;
+
+  while (cursor < normalized.length) {
+    let earliestTag = null;
+    let earliestOpen = null;
+
+    for (const tagName of PROMPT_XML_TAGS) {
+      if (disabled[tagName]) continue;
+      let match = cachedOpen[tagName];
+      if (!match || match.start < cursor) {
+        match = findOpenTag(normalized, tagName, cursor);
+        if (!match) {
+          disabled[tagName] = true;
+          continue;
+        }
+        cachedOpen[tagName] = match;
+      }
+      if (!earliestOpen || match.start < earliestOpen.start) {
+        earliestOpen = match;
+        earliestTag = tagName;
+      }
+    }
+
+    if (!earliestOpen) break;
+
+    const prefix = normalized.slice(cursor, earliestOpen.start);
+    const close = earliestTag === 'USER_REQUEST'
+      ? findLastCloseTag(normalized, earliestTag, earliestOpen.end)
+      : findCloseTag(normalized, earliestTag, earliestOpen.end);
+
+    if (!close) {
+      if (earliestTag === 'USER_REQUEST' && !state.hasNonWhitespace && prefix.trim() === '') {
+        pushNonEmptyChunk(chunks, prefix, state);
+        pushNonEmptyChunk(chunks, normalized.slice(earliestOpen.end), state);
+        cursor = normalized.length;
+        break;
+      }
+      // Missing closing tag: keep literal tag/text intact without swallowing user content.
+      disabled[earliestTag] = true;
+      pushNonEmptyChunk(chunks, normalized.slice(cursor, earliestOpen.end), state);
+      cursor = earliestOpen.end;
+      continue;
+    }
+
+    pushNonEmptyChunk(chunks, prefix, state);
+
+    if (earliestTag === 'USER_REQUEST') {
+      pushNonEmptyChunk(chunks, normalized.slice(earliestOpen.end, close.start), state);
+    } else if (chunks.length > 0 && close.end < normalized.length) {
+      const prevChunk = chunks[chunks.length - 1];
+      const prevCh = prevChunk[prevChunk.length - 1];
+      const nextCh = normalized[close.end];
+      if (!/\s/.test(prevCh) && !/\s/.test(nextCh)) {
+        chunks.push(' ');
+      }
+    }
+
+    cursor = close.end;
+  }
+
+  const combined = cursor === 0
+    ? normalized
+    : (cursor < normalized.length ? `${chunks.join('')}${normalized.slice(cursor)}` : chunks.join(''));
+
+  return combined.replace(/\n(?:[ \t]*\n)+/g, '\n\n').trim();
+}
+
+function computeIsNoise(type, source, rawContent) {
+  if (type === 'SYSTEM_MESSAGE' || type === 'CHECKPOINT') {
+    return 1;
+  }
+  if (
+    type !== 'USER_INPUT'
+    && type !== 'PLANNER_RESPONSE'
+    && type !== 'ERROR_MESSAGE'
+    && source.toLowerCase() !== 'error'
+    && rawContent
+  ) {
+    const trimmed = rawContent.trimStart();
+    for (const marker of HARNESS_NOISE_MARKERS) {
+      if (trimmed.startsWith(marker)) {
+        return 1;
+      }
+    }
+    if (trimmed.startsWith(INJECTED_SYSTEM_PREAMBLE)) {
+      const afterPreamble = trimmed.slice(
+        INJECTED_SYSTEM_PREAMBLE.length,
+        INJECTED_SYSTEM_PREAMBLE.length + 256
+      );
+      for (const marker of HARNESS_NOISE_MARKERS) {
+        if (afterPreamble.includes(marker)) {
+          return 1;
+        }
+      }
+    }
+  }
+  return 0;
 }
 
 /**
@@ -263,10 +488,13 @@ export function normalizeStepRecord(rawObj) {
   const files = extractReferencedFiles(rawObj);
 
   let rawText = '';
+  let ftsText = '';
+  let rawContentForNoise = '';
 
   if (type === 'USER_INPUT') {
     const content = getStringField(rawObj.content) || getStringField(rawObj.text) || getStringField(rawObj.message);
     rawText = truncateCap(content, 16000);
+    ftsText = truncateCap(cleanUserPromptText(content), 16000);
   } else if (type === 'PLANNER_RESPONSE') {
     const parts = [];
     const content = getStringField(rawObj.content) || getStringField(rawObj.response) || getStringField(rawObj.text);
@@ -288,6 +516,7 @@ export function normalizeStepRecord(rawObj) {
       parts.push(`[error] ${truncateCap(errText, 2000)}`);
     }
     rawText = parts.join('\n').trim();
+    ftsText = rawText;
   } else if (type === 'ERROR_MESSAGE') {
     const parts = [];
     const errText = getStringField(rawObj.error);
@@ -299,14 +528,19 @@ export function normalizeStepRecord(rawObj) {
       parts.push(truncateCap(content, 4000));
     }
     rawText = parts.join('\n').trim();
+    ftsText = rawText;
   } else {
     const parts = [];
     const content = getStringField(rawObj.content) || getStringField(rawObj.summary) || getStringField(rawObj.message);
     const errText = getStringField(rawObj.error);
     if (content) parts.push(content);
     if (errText && errText !== content) parts.push(`[error] ${errText}`);
-    rawText = truncateHeadTail(parts.join('\n').trim(), 2500, 1600, 800);
+    rawContentForNoise = parts.join('\n').trim();
+    rawText = truncateHeadTail(rawContentForNoise, 2500, 1600, 800);
+    ftsText = rawText;
   }
+
+  const isNoise = computeIsNoise(type, source, rawContentForNoise);
 
   return {
     step_index: stepIndex,
@@ -314,8 +548,10 @@ export function normalizeStepRecord(rawObj) {
     type,
     created_at: createdAt,
     raw_text: rawText,
-    cjk_bigrams: extractCjkBigrams(rawText),
-    preview_text: makePreviewText(rawText),
+    fts_text: ftsText,
+    cjk_bigrams: extractCjkBigrams(ftsText),
+    preview_text: makePreviewText(ftsText),
+    is_noise: isNoise,
     files,
   };
 }
@@ -418,6 +654,20 @@ export function parseJsonlFd(fd, startByteOffset, fileSize, onRecord, options = 
       nextByteOffset: startOffset,
       processedLines: 0,
       skippedLines: 0,
+      timedOut: false,
+    };
+  }
+
+  const rawDeadline = options?.deadlineAt;
+  const hasDeadline = typeof rawDeadline === 'number' && Number.isFinite(rawDeadline);
+  const isTimedOut = () => hasDeadline && Date.now() >= rawDeadline;
+
+  if (isTimedOut()) {
+    return {
+      nextByteOffset: startOffset,
+      processedLines: 0,
+      skippedLines: 0,
+      timedOut: true,
     };
   }
 
@@ -434,6 +684,7 @@ export function parseJsonlFd(fd, startByteOffset, fileSize, onRecord, options = 
   let isFirstLine = startOffset === 0;
   let processedLines = 0;
   let skippedLines = 0;
+  let timedOut = false;
 
   const emitCompleteLine = (lineBuf) => {
     let end = lineBuf.length;
@@ -472,7 +723,12 @@ export function parseJsonlFd(fd, startByteOffset, fileSize, onRecord, options = 
     processedLines += 1;
   };
 
-  while (readPos < endOffset) {
+  while (!timedOut && readPos < endOffset) {
+    if (isTimedOut()) {
+      timedOut = true;
+      break;
+    }
+
     const want = Math.min(readBuf.length, endOffset - readPos);
     let chunkLen = 0;
     while (chunkLen < want) {
@@ -505,54 +761,67 @@ export function parseJsonlFd(fd, startByteOffset, fileSize, onRecord, options = 
       lineStartOffset += consumedBytes;
 
       emitCompleteLine(lineBuf);
+      if (!timedOut && isTimedOut()) {
+        timedOut = true;
+        break;
+      }
     }
   }
 
   let nextByteOffset = lineStartOffset;
 
-  if (tailLen > 0) {
-    const tailBuf = tailParts.length === 1 ? tailParts[0] : Buffer.concat(tailParts);
-    let tailStr = tailBuf.toString('utf8');
-    if (isFirstLine && tailStr.charCodeAt(0) === 0xfeff) {
-      tailStr = tailStr.slice(1);
-    }
-    const trimmed = tailStr.trim();
-
-    if (!trimmed) {
-      nextByteOffset = lineStartOffset + tailLen;
+  if (!timedOut && tailLen > 0) {
+    if (isTimedOut()) {
+      timedOut = true;
     } else {
-      let parsed;
-      let validJson = false;
-      try {
-        parsed = JSON.parse(trimmed);
-        validJson = true;
-      } catch {
-        // Incomplete trailing partial line without '\n': hold back nextByteOffset before this tail
-        nextByteOffset = lineStartOffset;
+      const tailBuf = tailParts.length === 1 ? tailParts[0] : Buffer.concat(tailParts);
+      let tailStr = tailBuf.toString('utf8');
+      if (isFirstLine && tailStr.charCodeAt(0) === 0xfeff) {
+        tailStr = tailStr.slice(1);
       }
+      const trimmed = tailStr.trim();
 
-      if (validJson) {
-        if (!isPlainObject(parsed)) {
-          skippedLines += 1;
-        } else {
-          const normalized = normalizeStepRecord(parsed);
-          if (!normalized) {
+      if (!trimmed) {
+        nextByteOffset = lineStartOffset + tailLen;
+      } else {
+        let parsed;
+        let validJson = false;
+        try {
+          parsed = JSON.parse(trimmed);
+          validJson = true;
+        } catch {
+          // Incomplete trailing partial line without '\n': hold back nextByteOffset before this tail
+          nextByteOffset = lineStartOffset;
+        }
+
+        if (validJson) {
+          if (!isPlainObject(parsed)) {
             skippedLines += 1;
           } else {
-            if (typeof onRecord === 'function') {
-              onRecord(normalized);
+            const normalized = normalizeStepRecord(parsed);
+            if (!normalized) {
+              skippedLines += 1;
+            } else {
+              if (typeof onRecord === 'function') {
+                onRecord(normalized);
+              }
+              processedLines += 1;
             }
-            processedLines += 1;
           }
+          nextByteOffset = lineStartOffset + tailLen;
         }
-        nextByteOffset = lineStartOffset + tailLen;
       }
     }
+  }
+
+  if (!timedOut && isTimedOut()) {
+    timedOut = true;
   }
 
   return {
     nextByteOffset,
     processedLines,
     skippedLines,
+    timedOut,
   };
 }

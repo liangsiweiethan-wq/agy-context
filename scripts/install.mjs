@@ -1,15 +1,20 @@
 #!/usr/bin/env node
 import {
-  copyFileSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
+  writeSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
@@ -69,8 +74,10 @@ export function checkNodeEnvironment(opts = {}) {
   const major = parts[0];
   const minor = parts[1];
 
-  if (!Number.isInteger(major) || !Number.isInteger(minor) || major < 22 || (major === 22 && minor < 5)) {
-    errors.push(`Node.js >= 22.5.0 is required (detected: ${rawVersion || 'unknown'}).`);
+  if (!Number.isInteger(major) || !Number.isInteger(minor) || major < 22 || (major === 22 && minor < 13)) {
+    errors.push(
+      `Node.js >= 22.13.0 is required for unflagged built-in node:sqlite (detected: ${rawVersion || 'unknown'}).`,
+    );
   }
 
   let fts5Supported = false;
@@ -80,7 +87,7 @@ export function checkNodeEnvironment(opts = {}) {
       sqliteMod = require('node:sqlite');
     } catch (err) {
       errors.push(
-        `Built-in node:sqlite module is required (${err?.message || err}). Use Node.js >= 22.13.0 (or 22.5–22.12 with --experimental-sqlite).`,
+        `Built-in node:sqlite module is required (${err?.message || err}). Node.js >= 22.13.0 is required for unflagged built-in node:sqlite.`,
       );
     }
   }
@@ -150,9 +157,9 @@ export function validatePluginManifest(manifestPath) {
   return { manifest: parsed, size: st.size };
 }
 
-function lstatOrNull(targetPath) {
+function lstatOrNull(targetPath, opts = undefined) {
   try {
-    return lstatSync(targetPath);
+    return lstatSync(targetPath, opts);
   } catch (err) {
     if (err && err.code === 'ENOENT') return null;
     throw err;
@@ -187,6 +194,46 @@ function collectAncestorIdentities(targetPath) {
     probe = parent;
   }
   return identities;
+}
+
+function assertTargetOwnership(dirPath, { expectedDev, expectedIno } = {}) {
+  const existing = lstatOrNull(dirPath, { bigint: true });
+  if (!existing) {
+    if (expectedDev !== undefined || expectedIno !== undefined) {
+      throw new Error(`Target directory disappeared before ownership verification: "${dirPath}"`);
+    }
+    return null;
+  }
+  if (existing.isSymbolicLink()) {
+    throw new Error(`Refusing symlink target directory: "${dirPath}"`);
+  }
+  if (!existing.isDirectory()) {
+    throw new Error(`Target path exists and is not a directory: "${dirPath}"`);
+  }
+  if (
+    (expectedDev !== undefined && existing.dev !== expectedDev) ||
+    (expectedIno !== undefined && existing.ino !== expectedIno)
+  ) {
+    throw new Error(`Directory identity mismatch at "${dirPath}" (possible concurrent swap).`);
+  }
+  if (lstatOrNull(join(dirPath, '.git'))) {
+    throw new Error(`Refusing to overwrite directory containing ".git": "${dirPath}"`);
+  }
+  const existingEntries = readdirSync(dirPath);
+  if (existingEntries.length > 0) {
+    const destManifest = join(dirPath, 'plugin.json');
+    try {
+      const verified = validatePluginManifest(destManifest);
+      if (verified.manifest.name !== PLUGIN_ID) {
+        throw new Error(`unexpected plugin name ${verified.manifest.name}`);
+      }
+    } catch (err) {
+      throw new Error(
+        `Refusing to overwrite existing non-empty directory without matching ${PLUGIN_ID} plugin.json ("${dirPath}"): ${err?.message || err}`,
+      );
+    }
+  }
+  return { dev: existing.dev, ino: existing.ino };
 }
 
 function assertSafeTargetDir(targetDir, repoRoot) {
@@ -238,32 +285,7 @@ function assertSafeTargetDir(targetDir, repoRoot) {
     throw new Error(`Refusing to install into repository or its ancestor: "${resolvedTarget}"`);
   }
 
-  const existing = lstatOrNull(resolvedTarget);
-  if (existing) {
-    if (existing.isSymbolicLink()) {
-      throw new Error(`Refusing symlink target directory: "${resolvedTarget}"`);
-    }
-    if (!existing.isDirectory()) {
-      throw new Error(`Target path exists and is not a directory: "${resolvedTarget}"`);
-    }
-    if (lstatOrNull(join(resolvedTarget, '.git'))) {
-      throw new Error(`Refusing to overwrite directory containing ".git": "${resolvedTarget}"`);
-    }
-    const existingEntries = readdirSync(resolvedTarget);
-    if (existingEntries.length > 0) {
-      const destManifest = join(resolvedTarget, 'plugin.json');
-      try {
-        const verified = validatePluginManifest(destManifest);
-        if (verified.manifest.name !== PLUGIN_ID) {
-          throw new Error(`unexpected plugin name ${verified.manifest.name}`);
-        }
-      } catch (err) {
-        throw new Error(
-          `Refusing to overwrite existing non-empty directory without matching ${PLUGIN_ID} plugin.json ("${resolvedTarget}"): ${err?.message || err}`,
-        );
-      }
-    }
-  }
+  assertTargetOwnership(resolvedTarget);
   return resolvedTarget;
 }
 
@@ -301,8 +323,66 @@ function validateSourceTree(srcPath, relLabel) {
   }
 }
 
+function copyFileFromFdStrict(srcPath, destPath, srcStat, relLabel) {
+  const readFlags =
+    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0);
+  let srcFd;
+  try {
+    srcFd = openSync(srcPath, readFlags);
+  } catch (err) {
+    if (err && err.code === 'ELOOP') {
+      throw new Error(`Refusing symlink during copy: "${relLabel}"`);
+    }
+    throw err;
+  }
+
+  try {
+    const fdStat = fstatSync(srcFd, { bigint: true });
+    if (!fdStat.isFile()) {
+      throw new Error(`Refusing non-regular file during copy: "${relLabel}"`);
+    }
+    if (fdStat.dev !== srcStat.dev || fdStat.ino !== srcStat.ino) {
+      throw new Error(`Source file identity changed during copy: "${relLabel}"`);
+    }
+
+    mkdirSync(dirname(destPath), { recursive: true });
+    const writeFlags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      (fsConstants.O_NOFOLLOW || 0);
+    const mode = Number(srcStat.mode & 0o777n) || 0o644;
+    const destFd = openSync(destPath, writeFlags, mode);
+    try {
+      const destFdStat = fstatSync(destFd, { bigint: true });
+      if (!destFdStat.isFile()) {
+        throw new Error(`Refusing non-regular destination during copy: "${destPath}"`);
+      }
+      const chunkBuf = Buffer.allocUnsafe(65536);
+      let readOffset = 0;
+      while (true) {
+        const bytesRead = readSync(srcFd, chunkBuf, 0, chunkBuf.length, readOffset);
+        if (bytesRead === 0) break;
+        let writtenTotal = 0;
+        while (writtenTotal < bytesRead) {
+          const written = writeSync(destFd, chunkBuf, writtenTotal, bytesRead - writtenTotal);
+          if (written <= 0) {
+            throw new Error(`Short write while copying "${relLabel}"`);
+          }
+          writtenTotal += written;
+        }
+        readOffset += bytesRead;
+      }
+    } finally {
+      closeSync(destFd);
+    }
+  } finally {
+    closeSync(srcFd);
+  }
+}
+
 function copyEntryStrict(srcPath, destPath, relLabel) {
-  const srcStat = lstatSync(srcPath);
+  const srcStat = lstatSync(srcPath, { bigint: true });
   if (srcStat.isSymbolicLink()) {
     throw new Error(`Refusing symlink during copy: "${relLabel}"`);
   }
@@ -331,16 +411,75 @@ function copyEntryStrict(srcPath, destPath, relLabel) {
   if (!srcStat.isFile()) {
     throw new Error(`Refusing non-regular file during copy: "${relLabel}"`);
   }
-  mkdirSync(dirname(destPath), { recursive: true });
-  copyFileSync(srcPath, destPath);
+  copyFileFromFdStrict(srcPath, destPath, srcStat, relLabel);
+}
+
+const EXPECTED_MCP_TOOLS = Object.freeze([
+  'transcript_search',
+  'transcript_read_steps',
+  'transcript_timeline',
+  'transcript_list_sessions',
+]);
+
+const EXPECTED_MCP_SERVER_ENTRY = '${PLUGIN_ROOT}/src/mcp-server.mjs';
+const REQUIRED_SRC_MODULES = Object.freeze([
+  'paths.mjs',
+  'tokenizer.mjs',
+  'extractor.mjs',
+  'synonyms.mjs',
+  'sessions.mjs',
+  'store.mjs',
+  'tools.mjs',
+  'mcp-server.mjs',
+  'regex-worker.mjs',
+]);
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function validateMcpConfig(mcpCfgPath) {
+  const mcpCfgStat = lstatOrNull(mcpCfgPath);
+  if (!mcpCfgStat || mcpCfgStat.isSymbolicLink() || !mcpCfgStat.isFile()) {
+    throw new Error(`Missing or invalid regular file mcp_config.json at "${mcpCfgPath}"`);
+  }
+  const mcpCfg = JSON.parse(readFileSync(mcpCfgPath, 'utf8'));
+  if (!isPlainObject(mcpCfg) || !isPlainObject(mcpCfg.mcpServers)) {
+    throw new Error('mcp_config.json must be a JSON object with "mcpServers".');
+  }
+  const ftsServer = mcpCfg.mcpServers.fts;
+  if (
+    !isPlainObject(ftsServer) ||
+    ftsServer.command !== 'node' ||
+    !Array.isArray(ftsServer.args) ||
+    !ftsServer.args.includes(EXPECTED_MCP_SERVER_ENTRY)
+  ) {
+    throw new Error(
+      `mcp_config.json must define "mcpServers.fts" with command "node" and args including "${EXPECTED_MCP_SERVER_ENTRY}".`,
+    );
+  }
+  if (!isPlainObject(ftsServer.tools)) {
+    throw new Error('mcp_config.json "mcpServers.fts.tools" must be a JSON object.');
+  }
+  for (const toolName of EXPECTED_MCP_TOOLS) {
+    const toolEntry = ftsServer.tools[toolName];
+    if (!isPlainObject(toolEntry)) {
+      throw new Error(`mcp_config.json "mcpServers.fts.tools" is missing "${toolName}".`);
+    }
+    if (toolEntry.eager !== true) {
+      throw new Error(`mcp_config.json tool "${toolName}" must explicitly set "eager": true.`);
+    }
+  }
+  return mcpCfg;
 }
 
 function verifyInstalledPayload(targetRoot) {
   const verified = validatePluginManifest(join(targetRoot, 'plugin.json'));
+  validateMcpConfig(join(targetRoot, 'mcp_config.json'));
   const requiredOutputs = [
     join(targetRoot, 'mcp_config.json'),
     join(targetRoot, 'package.json'),
-    join(targetRoot, 'src', 'mcp-server.mjs'),
+    ...REQUIRED_SRC_MODULES.map(mod => join(targetRoot, 'src', mod)),
     join(targetRoot, 'assets', 'logo.svg'),
   ];
   for (const requiredOut of requiredOutputs) {
@@ -350,6 +489,18 @@ function verifyInstalledPayload(targetRoot) {
     }
   }
   return verified;
+}
+
+function matchesDirIdentity(dirPath, identity) {
+  if (!identity) return false;
+  const cur = lstatOrNull(dirPath, { bigint: true });
+  return Boolean(
+    cur &&
+    !cur.isSymbolicLink() &&
+    cur.isDirectory() &&
+    cur.dev === identity.dev &&
+    cur.ino === identity.ino,
+  );
 }
 
 export function installPlugin({
@@ -366,16 +517,7 @@ export function installPlugin({
   const resolvedTarget = assertSafeTargetDir(targetDir, resolvedRepo);
 
   validatePluginManifest(join(resolvedRepo, 'plugin.json'));
-
-  const mcpCfgPath = join(resolvedRepo, 'mcp_config.json');
-  const mcpCfgStat = lstatOrNull(mcpCfgPath);
-  if (!mcpCfgStat || mcpCfgStat.isSymbolicLink() || !mcpCfgStat.isFile()) {
-    throw new Error(`Missing or invalid regular file mcp_config.json at "${mcpCfgPath}"`);
-  }
-  const mcpCfg = JSON.parse(readFileSync(mcpCfgPath, 'utf8'));
-  if (!mcpCfg || typeof mcpCfg !== 'object' || Array.isArray(mcpCfg) || !mcpCfg.mcpServers) {
-    throw new Error('mcp_config.json must be a JSON object with "mcpServers".');
-  }
+  validateMcpConfig(join(resolvedRepo, 'mcp_config.json'));
 
   const entriesToCopy = [];
   for (const entry of REQUIRED_RUNTIME_ENTRIES) {
@@ -398,6 +540,8 @@ export function installPlugin({
   const parentDir = dirname(resolvedTarget);
   mkdirSync(parentDir, { recursive: true });
   const stagingDir = mkdtempSync(join(parentDir, `.tmp-install-${process.pid}-`));
+  const stagingStat = lstatSync(stagingDir, { bigint: true });
+  const stagingIdentity = { dev: stagingStat.dev, ino: stagingStat.ino };
   let backupDir = null;
 
   try {
@@ -407,47 +551,123 @@ export function installPlugin({
 
     // Verify staged payload completely before replacing any existing install.
     verifyInstalledPayload(stagingDir);
+    if (!matchesDirIdentity(stagingDir, stagingIdentity)) {
+      throw new Error(`Staging directory identity changed before swap: "${stagingDir}"`);
+    }
 
-    const existing = lstatOrNull(resolvedTarget);
-    if (existing) {
-      if (existing.isSymbolicLink() || !existing.isDirectory() || lstatOrNull(join(resolvedTarget, '.git'))) {
-        throw new Error(`Refusing unsafe target path during swap: "${resolvedTarget}"`);
-      }
+    // Re-check target ownership right before swap and bind backup dev/ino immediately after rename.
+    const existingTargetId = assertTargetOwnership(resolvedTarget);
+    if (existingTargetId) {
       backupDir = join(
         parentDir,
         `.tmp-backup-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       );
       renameSync(resolvedTarget, backupDir);
+      try {
+        assertTargetOwnership(backupDir, {
+          expectedDev: existingTargetId.dev,
+          expectedIno: existingTargetId.ino,
+        });
+      } catch (ownershipErr) {
+        const canRestoreSameDir =
+          matchesDirIdentity(backupDir, existingTargetId) && !lstatOrNull(resolvedTarget);
+        if (canRestoreSameDir) {
+          try {
+            renameSync(backupDir, resolvedTarget);
+          } catch (rollbackErr) {
+            throw new Error(
+              `Backup failed ownership check (${ownershipErr?.message || ownershipErr}); rollback from "${backupDir}" to "${resolvedTarget}" also failed (${rollbackErr?.message || rollbackErr}). Preserved backup at "${backupDir}".`,
+            );
+          }
+          throw new Error(
+            `Aborted install after backup failed ownership check; restored "${resolvedTarget}": ${ownershipErr?.message || ownershipErr}`,
+          );
+        }
+        throw new Error(
+          `Aborted install after backup failed ownership check; preserved backup at "${backupDir}" without deleting: ${ownershipErr?.message || ownershipErr}`,
+        );
+      }
     }
 
+    let verified;
+    let swapped = false;
     try {
       renameSync(stagingDir, resolvedTarget);
-    } catch (swapErr) {
-      if (backupDir && lstatOrNull(backupDir) && !lstatOrNull(resolvedTarget)) {
-        try {
-          renameSync(backupDir, resolvedTarget);
-        } catch {}
+      swapped = true;
+      if (!matchesDirIdentity(resolvedTarget, stagingIdentity)) {
+        throw new Error(
+          `Post-swap directory identity mismatch at "${resolvedTarget}" (possible concurrent swap).`,
+        );
       }
-      throw swapErr;
+      // Verify the live installed target BEFORE deleting backupDir so rollback stays intact on failure.
+      verified = verifyInstalledPayload(resolvedTarget);
+      if (!matchesDirIdentity(resolvedTarget, stagingIdentity)) {
+        throw new Error(
+          `Post-verify directory identity mismatch at "${resolvedTarget}" (possible concurrent swap).`,
+        );
+      }
+    } catch (swapOrVerifyErr) {
+      const targetIsOurs = swapped && matchesDirIdentity(resolvedTarget, stagingIdentity);
+      if (backupDir && lstatOrNull(backupDir)) {
+        let rollbackErrorMsg = null;
+        try {
+          if (swapped) {
+            if (targetIsOurs) {
+              if (!lstatOrNull(stagingDir)) {
+                renameSync(resolvedTarget, stagingDir);
+              } else {
+                rmSync(resolvedTarget, { recursive: true, force: true });
+              }
+            } else if (lstatOrNull(resolvedTarget)) {
+              rollbackErrorMsg = `target path "${resolvedTarget}" changed unexpectedly during swap`;
+            }
+          }
+          if (!rollbackErrorMsg) {
+            if (!lstatOrNull(resolvedTarget)) {
+              if (matchesDirIdentity(backupDir, existingTargetId)) {
+                renameSync(backupDir, resolvedTarget);
+              } else {
+                rollbackErrorMsg = `backup directory "${backupDir}" identity changed unexpectedly`;
+              }
+            } else {
+              rollbackErrorMsg = `target path "${resolvedTarget}" still exists`;
+            }
+          }
+        } catch (rollbackErr) {
+          rollbackErrorMsg = rollbackErr?.message || String(rollbackErr);
+        }
+        if (rollbackErrorMsg) {
+          throw new Error(
+            `${swapOrVerifyErr?.message || swapOrVerifyErr}; rollback from "${backupDir}" to "${resolvedTarget}" failed (${rollbackErrorMsg}). Preserved backup at "${backupDir}".`,
+          );
+        }
+      } else if (targetIsOurs) {
+        try {
+          rmSync(resolvedTarget, { recursive: true, force: true });
+        } catch (cleanupErr) {
+          throw new Error(
+            `${swapOrVerifyErr?.message || swapOrVerifyErr}; cleanup of partial install at "${resolvedTarget}" also failed (${cleanupErr?.message || cleanupErr}).`,
+          );
+        }
+      }
+      throw swapOrVerifyErr;
     }
 
-    if (backupDir && lstatOrNull(backupDir)) {
+    if (backupDir && matchesDirIdentity(backupDir, existingTargetId)) {
       rmSync(backupDir, { recursive: true, force: true });
     }
+
+    return {
+      targetDir: resolvedTarget,
+      manifest: verified.manifest,
+      manifestBytes: verified.size,
+      copiedEntries: entriesToCopy.map(item => item.entry),
+    };
   } finally {
-    if (lstatOrNull(stagingDir)) {
+    if (matchesDirIdentity(stagingDir, stagingIdentity)) {
       rmSync(stagingDir, { recursive: true, force: true });
     }
   }
-
-  const verified = verifyInstalledPayload(resolvedTarget);
-
-  return {
-    targetDir: resolvedTarget,
-    manifest: verified.manifest,
-    manifestBytes: verified.size,
-    copiedEntries: entriesToCopy.map(item => item.entry),
-  };
 }
 
 function parseCliArgs(argv) {
@@ -514,7 +734,7 @@ if (isMainModule()) {
     console.log('');
     console.log('Next steps:');
     console.log('1. Restart Antigravity so the MCP plugin is loaded.');
-    console.log('2. Use transcript_search, transcript_read_steps, or transcript_timeline.');
+    console.log('2. Use transcript_list_sessions, transcript_search, transcript_read_steps, or transcript_timeline.');
   } catch (err) {
     console.error(`Install failed: ${err?.message || err}`);
     process.exit(1);

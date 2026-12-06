@@ -8,6 +8,11 @@ import {
 } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  MessageChannel,
+  Worker,
+  receiveMessageOnPort,
+} from 'node:worker_threads';
+import {
   assertCacheOutsideBrainDir,
   enforcePrivateFileModes,
   ensurePrivateCacheDir,
@@ -17,18 +22,39 @@ import {
   resolveCacheDir,
   validateConversationId,
 } from './paths.mjs';
-import {
-  extractHighlightTerms,
-  segmentCjkForFts,
-  tokenizeSearchQuery,
-} from './tokenizer.mjs';
 import { parseJsonlFd } from './extractor.mjs';
+import {
+  buildExpandedQueryPlan,
+  buildRelaxedQueryPlan,
+  compileSafeRegex,
+  extractHighlightTerms,
+  parseSearchQueryPlan,
+  segmentCjkForFts,
+} from './tokenizer.mjs';
+import { listRecentSessions } from './sessions.mjs';
 
-const SCHEMA_VERSION = '3';
+const SCHEMA_VERSION = '4';
 const FINGERPRINT_WINDOW_BYTES = 4096;
 const MAX_READ_STEPS_RETURN = 50;
+const REGEX_BATCH_SIZE = 100;
+const WORKER_REGEX_CHUNK_SIZE = 25;
+const WORKER_BOOT_TIMEOUT_MS = 1000;
+const JS_VERIFY_SCAN_LIMIT = 5000;
+const MULTI_BRANCH_STEP_LIMIT = 20000;
+const DEFAULT_REGEX_DEADLINE_MS = 250;
+const COLD_REGEX_SINGLE_DEADLINE_MS = 750;
+const CROSS_SESSION_FTS_DEADLINE_MS = 3000;
+const CROSS_SESSION_REGEX_DEADLINE_MS = 600;
+const COLD_REGEX_CROSS_DEADLINE_MS = 1000;
+const LARGE_COLD_SESSION_BYTES = 25 * 1024 * 1024;
+const WARM_LARGE_DELTA_BYTES = 2 * 1024 * 1024;
+const DEFAULT_AROUND_WINDOW = 2;
+const MAX_AROUND_WINDOW = 10;
+const HAS_CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u30FC\uFF70]/u;
+
 const VALID_ROLES = new Set(['all', 'user', 'assistant', 'error', 'tool', 'system']);
 const VALID_SORTS = new Set(['hybrid', 'recent', 'relevance']);
+const VALID_MODES = new Set(['fts', 'regex']);
 const VALID_TIMELINE_KINDS = new Set(['user', 'files', 'all']);
 
 const SCHEMA_SQL = `
@@ -43,9 +69,13 @@ const SCHEMA_SQL = `
     type TEXT NOT NULL,
     created_at TEXT NOT NULL,
     raw_text TEXT NOT NULL,
+    fts_text TEXT NOT NULL DEFAULT '',
     preview_text TEXT NOT NULL,
-    files_json TEXT NOT NULL
+    files_json TEXT NOT NULL,
+    is_noise INTEGER NOT NULL DEFAULT 0
   );
+
+  CREATE INDEX IF NOT EXISTS idx_steps_noise_step ON steps(is_noise, step_index);
 
   CREATE VIRTUAL TABLE IF NOT EXISTS steps_fts USING fts5(
     raw_text,
@@ -53,6 +83,10 @@ const SCHEMA_SQL = `
     tokenize='unicode61'
   );
 `;
+
+let cachedRegexWorker = null;
+let regexWorkerReady = false;
+let pendingWorkerState = null;
 
 function makeCodedError(message, code) {
   const err = new Error(message);
@@ -144,8 +178,16 @@ function removeDbFilesQuietly(dbPath) {
   }
 }
 
-function configureDbPragmas(db) {
-  db.exec('PRAGMA busy_timeout = 5000;');
+function clampBusyTimeoutMs(deadlineAt, defaultMs = 5000) {
+  if (!Number.isFinite(deadlineAt)) return defaultMs;
+  return Math.min(defaultMs, Math.max(0, Math.floor(deadlineAt - Date.now())));
+}
+
+function configureDbPragmas(db, busyTimeoutMs = 5000) {
+  const safeTimeout = Number.isFinite(busyTimeoutMs)
+    ? Math.max(0, Math.min(5000, Math.floor(busyTimeoutMs)))
+    : 5000;
+  db.exec(`PRAGMA busy_timeout = ${safeTimeout};`);
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA synchronous = NORMAL;');
 }
@@ -155,11 +197,17 @@ function readSchemaAndMeta(db) {
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('meta', 'steps', 'steps_fts')")
     .all();
   const names = new Set(existing.map((row) => row.name));
-  const hasCompleteSchema = names.has('meta') && names.has('steps') && names.has('steps_fts');
+  const hasAnyTables = existing.length > 0;
+  const hasTables = names.has('meta') && names.has('steps') && names.has('steps_fts');
 
-  if (!hasCompleteSchema) {
-    return { hasCompleteSchema: false, meta: Object.create(null) };
+  if (!hasTables) {
+    return { hasCompleteSchema: false, hasAnyTables, meta: Object.create(null) };
   }
+
+  const stepCols = new Set(
+    db.prepare('PRAGMA table_info(steps)').all().map((col) => col.name)
+  );
+  const hasV4Columns = stepCols.has('is_noise') && stepCols.has('fts_text');
 
   const metaRows = db.prepare('SELECT key, value FROM meta').all();
   const meta = Object.create(null);
@@ -167,7 +215,7 @@ function readSchemaAndMeta(db) {
     meta[row.key] = row.value;
   }
 
-  return { hasCompleteSchema: true, meta };
+  return { hasCompleteSchema: hasV4Columns, hasAnyTables: true, meta };
 }
 
 function isGenuineCorruptionError(err) {
@@ -179,17 +227,20 @@ function isGenuineCorruptionError(err) {
   return err.code === 'ERR_SQLITE_ERROR' && /malformed|not a database|corrupt|file is encrypted/i.test(detail);
 }
 
-function openCacheDatabase(dbPath) {
+function openCacheDatabase(dbPath, opts = {}) {
   assertNotSymlinkIfExists(dbPath);
   assertNotSymlinkIfExists(`${dbPath}-wal`);
   assertNotSymlinkIfExists(`${dbPath}-shm`);
 
+  const busyTimeoutMs = clampBusyTimeoutMs(opts?.deadlineAt);
   let db = null;
   try {
     db = new DatabaseSync(dbPath);
-    configureDbPragmas(db);
-    const { hasCompleteSchema, meta } = readSchemaAndMeta(db);
-    if (!hasCompleteSchema) {
+    configureDbPragmas(db, busyTimeoutMs);
+    const { hasCompleteSchema, hasAnyTables, meta } = readSchemaAndMeta(db);
+    // Only apply SCHEMA_SQL directly on a truly empty DB; incomplete legacy v3 DBs
+    // must be dropped and rebuilt atomically inside syncConversationIndex.
+    if (!hasAnyTables) {
       db.exec(SCHEMA_SQL);
     }
     verifyAndEnforcePrivateDbFiles(dbPath);
@@ -203,7 +254,7 @@ function openCacheDatabase(dbPath) {
     removeDbFilesQuietly(dbPath);
     const freshDb = new DatabaseSync(dbPath);
     try {
-      configureDbPragmas(freshDb);
+      configureDbPragmas(freshDb, clampBusyTimeoutMs(opts?.deadlineAt));
       freshDb.exec(SCHEMA_SQL);
       verifyAndEnforcePrivateDbFiles(dbPath);
       return {
@@ -289,6 +340,12 @@ export function syncConversationIndex(conversationId, opts = {}) {
   const validId = validateConversationId(conversationId);
   assertCacheOutsideBrainDir(resolveCacheDir(opts), resolveBrainDir(opts));
 
+  const syncStartedAt = Date.now();
+  const maxColdBytes = Number.isFinite(opts?.maxColdBytes) && opts.maxColdBytes > 0
+    ? opts.maxColdBytes
+    : Infinity;
+  const deadlineAt = Number.isFinite(opts?.deadlineAt) ? opts.deadlineAt : Infinity;
+
   const openedSource = openTranscriptReadOnly(validId, opts);
   if (!openedSource.found) {
     return {
@@ -321,10 +378,34 @@ export function syncConversationIndex(conversationId, opts = {}) {
       mtimeMs,
     };
 
-    ensurePrivateCacheDir(opts);
-    dbPath = resolveCacheDbPath(validId, opts);
+    const candidateDbPath = resolveCacheDbPath(validId, opts);
+    if (fileSize > maxColdBytes) {
+      const existingStat = assertNotSymlinkIfExists(candidateDbPath);
+      assertNotSymlinkIfExists(`${candidateDbPath}-wal`);
+      assertNotSymlinkIfExists(`${candidateDbPath}-shm`);
+      if (!existingStat || !existingStat.isFile() || existingStat.size === 0) {
+        return {
+          ok: false,
+          found: true,
+          skippedLarge: true,
+          conversationId: validId,
+        };
+      }
+    }
 
-    const opened = openCacheDatabase(dbPath);
+    if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
+      return {
+        ok: false,
+        found: true,
+        timedOut: true,
+        conversationId: validId,
+      };
+    }
+
+    ensurePrivateCacheDir(opts);
+    dbPath = candidateDbPath;
+
+    const opened = openCacheDatabase(dbPath, { deadlineAt });
     db = opened.db;
 
     if (isMetaMatchedUpToDate(opened.meta, opened.hasCompleteSchema, opened.corruptRecovered, sourceInfo)) {
@@ -400,8 +481,42 @@ export function syncConversationIndex(conversationId, opts = {}) {
         }
       }
 
+      const deltaBytes = needsRebuild ? fileSize : (fileSize - savedByteOffset);
+      if (fileSize > maxColdBytes && (needsRebuild || deltaBytes > WARM_LARGE_DELTA_BYTES)) {
+        db.exec('ROLLBACK');
+        return {
+          ok: false,
+          found: true,
+          skippedLarge: true,
+          conversationId: validId,
+        };
+      }
+
+      if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
+        const partialStats = !needsRebuild && hasCompleteSchema ? getStatsSummary(db) : null;
+        db.exec('ROLLBACK');
+        return {
+          ok: false,
+          found: true,
+          timedOut: true,
+          partial: true,
+          conversationId: validId,
+          ...(partialStats && partialStats.totalSteps > 0 ? {
+            dbPath,
+            byteOffset: savedByteOffset,
+            fileSize,
+            mtimeMs,
+            totalSteps: partialStats.totalSteps,
+            maxStepIndex: partialStats.maxStepIndex,
+            addedSteps: 0,
+          } : {}),
+        };
+      }
+
       if (needsRebuild) {
-        db.exec('DROP TABLE IF EXISTS steps_fts; DROP TABLE IF EXISTS steps; DELETE FROM meta;');
+        db.exec(
+          'DROP INDEX IF EXISTS idx_steps_noise_step; DROP TABLE IF EXISTS steps_fts; DROP TABLE IF EXISTS steps; DROP TABLE IF EXISTS meta;'
+        );
         db.exec(SCHEMA_SQL);
       }
 
@@ -412,14 +527,19 @@ export function syncConversationIndex(conversationId, opts = {}) {
       );
       const upsertStepStmt = db.prepare(`
         INSERT OR REPLACE INTO steps (
-          step_index, source, type, created_at, raw_text, preview_text, files_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          step_index, source, type, created_at, raw_text, fts_text, preview_text, files_json, is_noise
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       let addedSteps = 0;
+      const parseDeadlineAt = Number.isFinite(deadlineAt)
+        ? ((deadlineAt - syncStartedAt > 60) ? (deadlineAt - 50) : deadlineAt)
+        : Infinity;
+      const parseOpts = Number.isFinite(parseDeadlineAt) ? { deadlineAt: parseDeadlineAt } : {};
       const parsed = parseJsonlFd(fd, readFromOffset, fileSize, (rec) => {
         const filesJson = JSON.stringify(Array.isArray(rec.files) ? rec.files : []);
-        const segmentedRaw = segmentCjkForFts(rec.raw_text);
+        const ftsText = rec.fts_text ?? rec.raw_text;
+        const segmentedRaw = segmentCjkForFts(ftsText);
         deleteFtsStmt.run(rec.step_index);
         insertFtsStmt.run(rec.step_index, segmentedRaw, rec.cjk_bigrams ?? '');
         upsertStepStmt.run(
@@ -428,39 +548,74 @@ export function syncConversationIndex(conversationId, opts = {}) {
           rec.type,
           rec.created_at,
           rec.raw_text,
+          ftsText,
           rec.preview_text,
-          filesJson
+          filesJson,
+          rec.is_noise ? 1 : 0
         );
         addedSteps += 1;
-      });
+      }, parseOpts);
 
-      const newByteOffset = parsed.nextByteOffset;
-      const newPrefixSha256 = computeOffsetFingerprint(fd, newByteOffset);
-      const { totalSteps, maxStepIndex } = getStatsSummary(db);
+      const persistMetadataAndCommit = () => {
+        const newByteOffset = parsed.nextByteOffset;
+        const newPrefixSha256 = computeOffsetFingerprint(fd, newByteOffset);
+        const { totalSteps, maxStepIndex } = getStatsSummary(db);
 
-      const upsertMetaStmt = db.prepare(
-        'INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)'
-      );
-      const nowIso = new Date().toISOString();
-      const metaEntries = [
-        ['schema_version', SCHEMA_VERSION],
-        ['source_file', openedSource.filename],
-        ['source_path', openedSource.path],
-        ['source_dev', sourceDev],
-        ['source_ino', sourceIno],
-        ['source_mtime_ns', mtimeNs],
-        ['prefix_sha256', newPrefixSha256],
-        ['byte_offset', String(newByteOffset)],
-        ['mtime_ms', String(mtimeMs)],
-        ['file_size', String(fileSize)],
-        ['max_step_index', String(maxStepIndex)],
-        ['updated_at', nowIso],
-      ];
-      for (const [k, v] of metaEntries) {
-        upsertMetaStmt.run(k, v);
+        const upsertMetaStmt = db.prepare(
+          'INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)'
+        );
+        const nowIso = new Date().toISOString();
+        const metaEntries = [
+          ['schema_version', SCHEMA_VERSION],
+          ['source_file', openedSource.filename],
+          ['source_path', openedSource.path],
+          ['source_dev', sourceDev],
+          ['source_ino', sourceIno],
+          ['source_mtime_ns', mtimeNs],
+          ['prefix_sha256', newPrefixSha256],
+          ['byte_offset', String(newByteOffset)],
+          ['mtime_ms', String(mtimeMs)],
+          ['file_size', String(fileSize)],
+          ['max_step_index', String(maxStepIndex)],
+          ['updated_at', nowIso],
+        ];
+        for (const [k, v] of metaEntries) {
+          upsertMetaStmt.run(k, v);
+        }
+
+        db.exec('COMMIT');
+        return { newByteOffset, totalSteps, maxStepIndex };
+      };
+
+      if (parsed.timedOut) {
+        if (addedSteps > 0 || parsed.nextByteOffset > readFromOffset) {
+          const { newByteOffset, totalSteps, maxStepIndex } = persistMetadataAndCommit();
+          return {
+            ok: false,
+            found: true,
+            timedOut: true,
+            partial: true,
+            conversationId: validId,
+            dbPath,
+            byteOffset: newByteOffset,
+            fileSize,
+            mtimeMs,
+            totalSteps,
+            maxStepIndex,
+            addedSteps,
+          };
+        }
+        db.exec('ROLLBACK');
+        return {
+          ok: false,
+          found: true,
+          timedOut: true,
+          partial: true,
+          conversationId: validId,
+        };
       }
 
-      db.exec('COMMIT');
+      const { newByteOffset, totalSteps, maxStepIndex } = persistMetadataAndCommit();
 
       return {
         ok: true,
@@ -544,6 +699,40 @@ function safeSlice(str, start, end) {
   return str.slice(s, e);
 }
 
+function extractCenteredWindow(normalized, anchor, winStart, maxLen) {
+  let start = winStart;
+  let end = Math.min(normalized.length, start + maxLen);
+  if (end === normalized.length) {
+    start = Math.max(0, end - maxLen);
+  }
+
+  const hasPrefix = start > 0;
+  const hasSuffix = end < normalized.length;
+  const reserved = (hasPrefix ? 3 : 0) + (hasSuffix ? 3 : 0);
+  const innerBudget = Math.max(10, maxLen - reserved);
+
+  if (hasPrefix && start + 14 < anchor) {
+    const spaceIdx = normalized.indexOf(' ', start);
+    if (spaceIdx !== -1 && spaceIdx - start <= 14 && spaceIdx + 1 < anchor) {
+      start = spaceIdx + 1;
+    }
+  }
+
+  end = Math.min(normalized.length, start + innerBudget);
+  if (hasSuffix && end < normalized.length) {
+    const spaceIdx = normalized.lastIndexOf(' ', end);
+    if (spaceIdx > start + Math.floor(innerBudget * 0.6)) {
+      end = spaceIdx;
+    }
+  }
+
+  let core = safeSlice(normalized, start, end).trim();
+  if (core.length > innerBudget) {
+    core = safeSlice(core, 0, innerBudget).trimEnd();
+  }
+  return `${hasPrefix ? '...' : ''}${core}${hasSuffix ? '...' : ''}`;
+}
+
 /**
  * Create a compact match-centered snippet around highlight terms.
  */
@@ -600,37 +789,26 @@ export function makeSnippet(rawText, highlightTerms = [], maxLen = 280) {
     }
   }
 
-  let start = bestStart;
-  let end = Math.min(normalized.length, start + maxLen);
-  if (end === normalized.length) {
-    start = Math.max(0, end - maxLen);
+  return extractCenteredWindow(normalized, bestAnchor, bestStart, maxLen);
+}
+
+function makeRegexSnippet(rawText, matchIndex, maxLen = 280) {
+  if (typeof rawText !== 'string' || rawText.length === 0 || maxLen <= 0) {
+    return '';
+  }
+  const normalized = rawText.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxLen) {
+    return normalized;
   }
 
-  const hasPrefix = start > 0;
-  const hasSuffix = end < normalized.length;
-  const reserved = (hasPrefix ? 3 : 0) + (hasSuffix ? 3 : 0);
-  const innerBudget = Math.max(10, maxLen - reserved);
-
-  if (hasPrefix && start + 14 < bestAnchor) {
-    const spaceIdx = normalized.indexOf(' ', start);
-    if (spaceIdx !== -1 && spaceIdx - start <= 14 && spaceIdx + 1 < bestAnchor) {
-      start = spaceIdx + 1;
-    }
+  const leadWs = rawText.length - rawText.trimStart().length;
+  let anchor = 0;
+  if (matchIndex > leadWs) {
+    anchor = rawText.slice(leadWs, matchIndex).replace(/\s+/g, ' ').length;
   }
-
-  end = Math.min(normalized.length, start + innerBudget);
-  if (hasSuffix && end < normalized.length) {
-    const spaceIdx = normalized.lastIndexOf(' ', end);
-    if (spaceIdx > start + Math.floor(innerBudget * 0.6)) {
-      end = spaceIdx;
-    }
-  }
-
-  let core = safeSlice(normalized, start, end).trim();
-  if (core.length > innerBudget) {
-    core = safeSlice(core, 0, innerBudget).trimEnd();
-  }
-  return `${hasPrefix ? '...' : ''}${core}${hasSuffix ? '...' : ''}`;
+  anchor = Math.min(normalized.length, Math.max(0, anchor));
+  const winStart = Math.max(0, anchor - Math.floor(maxLen * 0.35));
+  return extractCenteredWindow(normalized, anchor, winStart, maxLen);
 }
 
 function countOccurrences(haystack, needle) {
@@ -646,94 +824,385 @@ function countOccurrences(haystack, needle) {
   return count;
 }
 
-/**
- * Search a synced conversation transcript with FTS5, single-CJK fallback, and hybrid ranking.
- */
-export function searchTranscript(conversationId, query, options = {}, envOpts = {}) {
-  if (typeof query !== 'string') {
-    throw new TypeError('query must be a string');
+function assertPlainOptions(options) {
+  if (options !== undefined && options !== null && (typeof options !== 'object' || Array.isArray(options))) {
+    throw makeCodedError('options must be a plain object', 'INVALID_ARGUMENT');
+  }
+  return options ?? {};
+}
+
+function parseCommonSearchOptions(options) {
+  const opts = assertPlainOptions(options);
+
+  const role = opts.role ?? 'all';
+  if (typeof role !== 'string' || !VALID_ROLES.has(role)) {
+    throw makeCodedError(`Invalid role: ${role}`, 'INVALID_ARGUMENT');
   }
 
-  const role = options.role ?? 'all';
-  if (!VALID_ROLES.has(role)) {
-    throw new Error(`Invalid role: ${role}`);
+  const sort = opts.sort ?? 'hybrid';
+  if (typeof sort !== 'string' || !VALID_SORTS.has(sort)) {
+    throw makeCodedError(`Invalid sort: ${sort}`, 'INVALID_ARGUMENT');
   }
 
-  const sort = options.sort ?? 'hybrid';
-  if (!VALID_SORTS.has(sort)) {
-    throw new Error(`Invalid sort: ${sort}`);
+  const mode = opts.mode ?? 'fts';
+  if (typeof mode !== 'string' || !VALID_MODES.has(mode)) {
+    throw makeCodedError(`Invalid mode: ${mode}`, 'INVALID_ARGUMENT');
   }
 
-  const afterStep = options.after_step ?? null;
+  let expand = true;
+  if (opts.expand !== undefined) {
+    if (typeof opts.expand !== 'boolean') {
+      throw makeCodedError('expand must be a boolean', 'INVALID_ARGUMENT');
+    }
+    expand = opts.expand;
+  }
+
+  let includeSystem = false;
+  if (opts.include_system !== undefined) {
+    if (typeof opts.include_system !== 'boolean') {
+      throw makeCodedError('include_system must be a boolean', 'INVALID_ARGUMENT');
+    }
+    includeSystem = opts.include_system;
+  }
+
+  const afterStep = opts.after_step ?? null;
   if (afterStep !== null && (!Number.isInteger(afterStep) || afterStep < 0)) {
-    throw new Error('after_step must be a non-negative integer');
+    throw makeCodedError('after_step must be a non-negative integer', 'INVALID_ARGUMENT');
   }
 
-  const beforeStep = options.before_step ?? null;
+  const beforeStep = opts.before_step ?? null;
   if (beforeStep !== null && (!Number.isInteger(beforeStep) || beforeStep < 0)) {
-    throw new Error('before_step must be a non-negative integer');
+    throw makeCodedError('before_step must be a non-negative integer', 'INVALID_ARGUMENT');
   }
 
-  const rawLimit = options.limit ?? 8;
+  const rawLimit = opts.limit ?? 8;
   if (!Number.isInteger(rawLimit) || rawLimit < 1) {
-    throw new Error('limit must be a positive integer');
+    throw makeCodedError('limit must be a positive integer', 'INVALID_ARGUMENT');
   }
   const limit = Math.min(20, rawLimit);
 
-  const sync = syncConversationIndex(conversationId, envOpts);
-  if (!sync.found) {
-    return {
-      ok: false,
-      found: false,
-      reason: sync.reason,
-      conversationId: sync.conversationId,
-      query,
-      hits: [],
-    };
+  const hasExplicitDeadline = opts.deadlineMs !== undefined;
+  let deadlineMs = DEFAULT_REGEX_DEADLINE_MS;
+  if (hasExplicitDeadline) {
+    if (typeof opts.deadlineMs !== 'number' || !Number.isFinite(opts.deadlineMs) || opts.deadlineMs <= 0) {
+      throw makeCodedError('deadlineMs must be a positive number', 'INVALID_ARGUMENT');
+    }
+    deadlineMs = opts.deadlineMs;
   }
 
-  const tokenized = tokenizeSearchQuery(query);
-  if (tokenized.isEmpty) {
-    return {
-      ok: true,
-      found: true,
-      conversationId: sync.conversationId,
-      query,
-      role,
-      sort,
-      totalSteps: sync.totalSteps,
-      maxStepIndex: sync.maxStepIndex,
-      totalMatches: 0,
-      hits: [],
-    };
+  return {
+    role,
+    sort,
+    mode,
+    expand,
+    includeSystem,
+    afterStep,
+    beforeStep,
+    limit,
+    deadlineMs,
+    hasExplicitDeadline,
+  };
+}
+
+function resetRegexWorkerState(targetWorker = null) {
+  if (!targetWorker || cachedRegexWorker === targetWorker) {
+    cachedRegexWorker = null;
+    regexWorkerReady = false;
+  }
+  if (!targetWorker || pendingWorkerState?.worker === targetWorker) {
+    pendingWorkerState = null;
+  }
+}
+
+function startRegexWorkerEarly() {
+  if (cachedRegexWorker && regexWorkerReady) {
+    return;
+  }
+  if (pendingWorkerState) {
+    return;
   }
 
-  if (afterStep !== null && beforeStep !== null && afterStep > beforeStep) {
-    return {
-      ok: true,
-      found: true,
-      conversationId: sync.conversationId,
-      query,
-      role,
-      sort,
-      totalSteps: sync.totalSteps,
-      maxStepIndex: sync.maxStepIndex,
-      totalMatches: 0,
-      hits: [],
-    };
+  const bootSab = new SharedArrayBuffer(4);
+  const bootCtrl = new Int32Array(bootSab);
+  const worker = new Worker(new URL('./regex-worker.mjs', import.meta.url), {
+    workerData: { bootSab },
+    execArgv: [],
+  });
+  worker.unref();
+
+  const state = { worker, bootCtrl };
+  pendingWorkerState = state;
+
+  const clearAndAbortBoot = () => {
+    resetRegexWorkerState(worker);
+    if (Atomics.compareExchange(bootCtrl, 0, 0, -1) === 0) {
+      Atomics.notify(bootCtrl, 0);
+    }
+  };
+  worker.on('error', clearAndAbortBoot);
+  worker.on('exit', clearAndAbortBoot);
+}
+
+function ensureRegexWorker(bootWaitMs = WORKER_BOOT_TIMEOUT_MS) {
+  if (cachedRegexWorker && regexWorkerReady) {
+    return cachedRegexWorker;
   }
 
-  const highlightTerms = extractHighlightTerms(query);
-  const singleCjkChars = Array.isArray(tokenized.singleCjkChars) ? tokenized.singleCjkChars : [];
-  const cjkRuns = Array.isArray(tokenized.cjkRuns) ? tokenized.cjkRuns : [];
-  const ftsMatch = typeof tokenized.ftsMatch === 'string' && tokenized.ftsMatch.length > 0
-    ? tokenized.ftsMatch
-    : null;
+  if (Number.isFinite(bootWaitMs) && bootWaitMs <= 0) {
+    return null;
+  }
 
-  let db = null;
+  if (!pendingWorkerState) {
+    startRegexWorkerEarly();
+  }
+  const pending = pendingWorkerState;
+  if (!pending) {
+    return null;
+  }
+
+  const waitTimeout = Number.isFinite(bootWaitMs)
+    ? Math.max(1, Math.min(WORKER_BOOT_TIMEOUT_MS, Math.ceil(bootWaitMs)))
+    : WORKER_BOOT_TIMEOUT_MS;
+
+  const bootResult = Atomics.wait(pending.bootCtrl, 0, 0, waitTimeout);
+  if (bootResult === 'timed-out' || Atomics.load(pending.bootCtrl, 0) !== 1) {
+    resetRegexWorkerState(pending.worker);
+    try {
+      pending.worker.terminate();
+    } catch {
+      // Ignore terminate failure
+    }
+    return null;
+  }
+
+  if (pendingWorkerState === pending) {
+    pendingWorkerState = null;
+  }
+  cachedRegexWorker = pending.worker;
+  regexWorkerReady = true;
+  return pending.worker;
+}
+
+function runRegexBatchInWorker(pattern, items, remainingMs) {
+  const worker = ensureRegexWorker(remainingMs);
+  if (!worker) {
+    return { timedOut: true, matches: [] };
+  }
+  const sab = new SharedArrayBuffer(4);
+  const ctrl = new Int32Array(sab);
+  const { port1, port2 } = new MessageChannel();
+
   try {
-    db = new DatabaseSync(sync.dbPath);
-    configureDbPragmas(db);
+    worker.postMessage({ sab, replyPort: port2, pattern, items }, [port2]);
+  } catch (err) {
+    resetRegexWorkerState(worker);
+    try {
+      port1.close();
+    } catch {
+      // Ignore close error
+    }
+    try {
+      port2.close();
+    } catch {
+      // Ignore close error
+    }
+    try {
+      worker.terminate();
+    } catch {
+      // Ignore terminate error
+    }
+    throw err;
+  }
+
+  const waitMs = Math.max(1, Math.ceil(remainingMs));
+  const waitStatus = Atomics.wait(ctrl, 0, 0, waitMs);
+  if (waitStatus === 'timed-out') {
+    resetRegexWorkerState(worker);
+    try {
+      worker.terminate();
+    } catch {
+      // Ignore terminate error
+    }
+    try {
+      port1.close();
+    } catch {
+      // Ignore close error
+    }
+    return { timedOut: true, matches: [] };
+  }
+
+  let received;
+  try {
+    received = receiveMessageOnPort(port1);
+  } finally {
+    try {
+      port1.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+
+  if (!received || !received.message) {
+    resetRegexWorkerState(worker);
+    try {
+      worker.terminate();
+    } catch {
+      // Ignore terminate error
+    }
+    throw makeCodedError('Regex worker exited unexpectedly', 'REGEX_WORKER_FAILED');
+  }
+
+  if (received.message.ok === false) {
+    throw makeCodedError(received.message.error || 'Invalid regex execution', 'INVALID_REGEX');
+  }
+
+  return {
+    timedOut: false,
+    matches: Array.isArray(received.message.matches) ? received.message.matches : [],
+  };
+}
+
+function getPlanHighlightTerms(plan) {
+  if (Array.isArray(plan?.highlightTerms)) {
+    return plan.highlightTerms;
+  }
+  const branches = Array.isArray(plan?.branches) ? plan.branches : [];
+  const terms = [];
+  const seen = new Set();
+  for (const branch of branches) {
+    for (const t of extractHighlightTerms(branch?.rawBranch ?? '')) {
+      if (!seen.has(t)) {
+        seen.add(t);
+        terms.push(t);
+      }
+    }
+  }
+  return terms;
+}
+
+function appendCommonSqlFilters(conditions, params, { role, includeSystem, afterStep, beforeStep }, alias = 's') {
+  const roleClause = buildRoleFilterClause(role, alias);
+  if (roleClause) {
+    conditions.push(roleClause);
+  }
+  if (!includeSystem && role !== 'system') {
+    conditions.push(`${alias}.is_noise = 0`);
+  }
+  if (afterStep !== null) {
+    conditions.push(`${alias}.step_index >= ?`);
+    params.push(afterStep);
+  }
+  if (beforeStep !== null) {
+    conditions.push(`${alias}.step_index <= ?`);
+    params.push(beforeStep);
+  }
+}
+
+function normalizeLatinSearchText(text) {
+  return segmentCjkForFts(text)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function rowPassesExpandedAndCjkChecks(row, { singleCjkChars, longCjkGroups, isExpanded }) {
+  const ftsText = typeof row.fts_text === 'string' ? row.fts_text : '';
+  if (singleCjkChars.length > 0) {
+    for (const ch of singleCjkChars) {
+      if (!ftsText.includes(ch)) {
+        return false;
+      }
+    }
+  }
+
+  if (isExpanded && longCjkGroups.length > 0) {
+    const paddedLatin = ` ${normalizeLatinSearchText(ftsText)} `;
+    for (const group of longCjkGroups) {
+      let groupMatched = false;
+      for (const term of group) {
+        if (HAS_CJK_CHAR_RE.test(term)) {
+          if (ftsText.includes(term)) {
+            groupMatched = true;
+            break;
+          }
+        } else {
+          const normTerm = normalizeLatinSearchText(term);
+          if (normTerm.length > 0 && paddedLatin.includes(` ${normTerm} `)) {
+            groupMatched = true;
+            break;
+          }
+        }
+      }
+      if (!groupMatched) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+function isPlanEmpty(plan) {
+  return !plan || !Array.isArray(plan.branches) || plan.branches.length === 0
+    || plan.branches.every((b) => b.isEmpty || !b.hasTokens);
+}
+
+function computeBranchNegBm25(row, ftsMatch, singleCjkChars) {
+  if (ftsMatch) {
+    const val = -Number(row.bm25_score ?? 0);
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  }
+  const ftsText = typeof row.fts_text === 'string' ? row.fts_text : '';
+  let hitsCount = 0;
+  for (const ch of singleCjkChars) {
+    hitsCount += countOccurrences(ftsText, ch);
+  }
+  return hitsCount;
+}
+
+/**
+ * Execute a parsed or expanded/relaxed FTS query plan independently per branch,
+ * normalize BM25 to [0, 1] per branch, and merge candidates by step_index.
+ */
+function executeFtsPlanOnDb(db, plan, params) {
+  const {
+    role,
+    includeSystem,
+    afterStep,
+    beforeStep,
+    sort,
+    maxStepIndex,
+    candidateLimit,
+    isExpanded = false,
+    deadlineAt = Infinity,
+  } = params;
+
+  const highlightTerms = getPlanHighlightTerms(plan);
+  const branches = Array.isArray(plan?.branches) ? plan.branches : [];
+  const isMultiBranch = branches.length > 1;
+  const candidateMap = new Map();
+  const branchCountByStep = new Map();
+  let singleBranchTotalMatches = 0;
+  let countedViaSingleBranchSql = false;
+  let partial = false;
+
+  for (const branch of branches) {
+    if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
+      partial = true;
+      break;
+    }
+    if (!branch || branch.isEmpty || !branch.hasTokens) continue;
+
+    const ftsMatch = typeof branch.ftsMatch === 'string' && branch.ftsMatch.length > 0
+      ? branch.ftsMatch
+      : null;
+    const singleCjkChars = Array.isArray(branch.singleCjkChars) ? branch.singleCjkChars : [];
+    const cjkRuns = isExpanded ? [] : (Array.isArray(branch.cjkRuns) ? branch.cjkRuns : []);
+    const longCjkGroups = isExpanded && Array.isArray(branch.longCjkGroups)
+      ? branch.longCjkGroups
+      : [];
+
+    if (!ftsMatch && singleCjkChars.length === 0) continue;
 
     const conditions = [];
     const baseParams = [];
@@ -742,30 +1211,16 @@ export function searchTranscript(conversationId, query, options = {}, envOpts = 
       conditions.push('steps_fts MATCH ?');
       baseParams.push(ftsMatch);
     }
-
     for (const ch of singleCjkChars) {
-      conditions.push('INSTR(s.raw_text, ?) > 0');
+      conditions.push('INSTR(s.fts_text, ?) > 0');
       baseParams.push(ch);
     }
-
     for (const run of cjkRuns) {
-      conditions.push('INSTR(s.raw_text, ?) > 0');
+      conditions.push('INSTR(s.fts_text, ?) > 0');
       baseParams.push(run);
     }
 
-    const roleClause = buildRoleFilterClause(role, 's');
-    if (roleClause) {
-      conditions.push(roleClause);
-    }
-
-    if (afterStep !== null) {
-      conditions.push('s.step_index >= ?');
-      baseParams.push(afterStep);
-    }
-    if (beforeStep !== null) {
-      conditions.push('s.step_index <= ?');
-      baseParams.push(beforeStep);
-    }
+    appendCommonSqlFilters(conditions, baseParams, { role, includeSystem, afterStep, beforeStep }, 's');
 
     const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const fromSql = ftsMatch
@@ -777,166 +1232,1133 @@ export function searchTranscript(conversationId, query, options = {}, envOpts = 
     if (ftsMatch) {
       scoreSelect = 'bm25(steps_fts) AS bm25_score';
     } else if (singleCjkChars.length > 0) {
-      const occExprs = singleCjkChars.map(() => '(LENGTH(s.raw_text) - LENGTH(REPLACE(s.raw_text, ?, \'\')))');
+      const occExprs = singleCjkChars.map(() => "(LENGTH(s.fts_text) - LENGTH(REPLACE(s.fts_text, ?, '')))");
       scoreSelect = `-(${occExprs.join(' + ')}) AS bm25_score`;
       for (const ch of singleCjkChars) {
         scoreParams.push(ch);
       }
     }
 
+    const orderByRel = ftsMatch
+      ? 'ORDER BY bm25(steps_fts) ASC, s.step_index DESC'
+      : 'ORDER BY bm25_score ASC, s.step_index DESC';
+
     const countRow = db
       .prepare(`SELECT COUNT(*) AS cnt ${fromSql} ${whereSql}`)
       .get(...baseParams);
-    const totalMatches = Number(countRow?.cnt ?? 0);
+    const branchSqlCount = Number(countRow?.cnt ?? 0);
+    if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
+      partial = true;
+      break;
+    }
+    if (branchSqlCount === 0) continue;
 
-    if (totalMatches === 0) {
+    const needsJsFilter = longCjkGroups.length > 0;
+    let branchRows = [];
+
+    if (needsJsFilter) {
+      if (branchSqlCount > JS_VERIFY_SCAN_LIMIT) {
+        partial = true;
+      }
+
+      if (sort === 'recent') {
+        branchRows = db
+          .prepare(
+            `SELECT s.step_index, s.source, s.type, s.created_at, s.raw_text, s.fts_text, s.files_json,
+                    LENGTH(s.raw_text) AS chars, ${scoreSelect}
+             ${fromSql} ${whereSql}
+             ORDER BY s.step_index DESC
+             LIMIT ?`
+          )
+          .all(...scoreParams, ...baseParams, JS_VERIFY_SCAN_LIMIT);
+      } else if (sort === 'relevance' || branchSqlCount <= JS_VERIFY_SCAN_LIMIT) {
+        branchRows = db
+          .prepare(
+            `SELECT s.step_index, s.source, s.type, s.created_at, s.raw_text, s.fts_text, s.files_json,
+                    LENGTH(s.raw_text) AS chars, ${scoreSelect}
+             ${fromSql} ${whereSql}
+             ${orderByRel}
+             LIMIT ?`
+          )
+          .all(...scoreParams, ...baseParams, JS_VERIFY_SCAN_LIMIT);
+      } else {
+        const localMap = new Map();
+        const relRows = db
+          .prepare(
+            `SELECT s.step_index, s.source, s.type, s.created_at, s.raw_text, s.fts_text, s.files_json,
+                    LENGTH(s.raw_text) AS chars, ${scoreSelect}
+             ${fromSql} ${whereSql}
+             ${orderByRel}
+             LIMIT 3000`
+          )
+          .all(...scoreParams, ...baseParams);
+        for (const r of relRows) {
+          localMap.set(Number(r.step_index), r);
+        }
+        const recRows = db
+          .prepare(
+            `SELECT s.step_index, s.source, s.type, s.created_at, s.raw_text, s.fts_text, s.files_json,
+                    LENGTH(s.raw_text) AS chars, ${scoreSelect}
+             ${fromSql} ${whereSql}
+             ORDER BY s.step_index DESC
+             LIMIT 2000`
+          )
+          .all(...scoreParams, ...baseParams);
+        for (const r of recRows) {
+          const idx = Number(r.step_index);
+          if (!localMap.has(idx)) {
+            localMap.set(idx, r);
+          }
+        }
+        branchRows = Array.from(localMap.values());
+      }
+
+      branchRows = branchRows.filter((row) =>
+        rowPassesExpandedAndCjkChecks(row, { singleCjkChars, longCjkGroups, isExpanded })
+      );
+      for (const row of branchRows) {
+        const idx = Number(row.step_index);
+        branchCountByStep.set(idx, (branchCountByStep.get(idx) ?? 0) + 1);
+      }
+    } else {
+      if (!isMultiBranch) {
+        singleBranchTotalMatches = branchSqlCount;
+        countedViaSingleBranchSql = true;
+      } else {
+        if (branchSqlCount > MULTI_BRANCH_STEP_LIMIT) {
+          partial = true;
+        }
+        const stepRows = db
+          .prepare(`SELECT s.step_index ${fromSql} ${whereSql} LIMIT ?`)
+          .all(...baseParams, MULTI_BRANCH_STEP_LIMIT);
+        for (const sr of stepRows) {
+          const idx = Number(sr.step_index);
+          branchCountByStep.set(idx, (branchCountByStep.get(idx) ?? 0) + 1);
+        }
+      }
+
+      const fetchLimit = isMultiBranch ? JS_VERIFY_SCAN_LIMIT : candidateLimit;
+      if (isMultiBranch && sort !== 'recent' && branchSqlCount > JS_VERIFY_SCAN_LIMIT) {
+        partial = true;
+      }
+
+      if (sort === 'recent') {
+        branchRows = db
+          .prepare(
+            `SELECT s.step_index, s.source, s.type, s.created_at, s.raw_text, s.fts_text, s.files_json,
+                    LENGTH(s.raw_text) AS chars, ${scoreSelect}
+             ${fromSql} ${whereSql}
+             ORDER BY s.step_index DESC
+             LIMIT ?`
+          )
+          .all(...scoreParams, ...baseParams, isMultiBranch ? Math.max(candidateLimit, 50) : candidateLimit);
+      } else if (sort === 'relevance' || (isMultiBranch && branchSqlCount <= JS_VERIFY_SCAN_LIMIT)) {
+        branchRows = db
+          .prepare(
+            `SELECT s.step_index, s.source, s.type, s.created_at, s.raw_text, s.fts_text, s.files_json,
+                    LENGTH(s.raw_text) AS chars, ${scoreSelect}
+             ${fromSql} ${whereSql}
+             ${orderByRel}
+             LIMIT ?`
+          )
+          .all(...scoreParams, ...baseParams, fetchLimit);
+      } else {
+        const relCap = isMultiBranch ? 3000 : 400;
+        const recCap = isMultiBranch ? 2000 : 200;
+        const localMap = new Map();
+        const relRows = db
+          .prepare(
+            `SELECT s.step_index, s.source, s.type, s.created_at, s.raw_text, s.fts_text, s.files_json,
+                    LENGTH(s.raw_text) AS chars, ${scoreSelect}
+             ${fromSql} ${whereSql}
+             ${orderByRel}
+             LIMIT ?`
+          )
+          .all(...scoreParams, ...baseParams, relCap);
+        for (const r of relRows) {
+          localMap.set(Number(r.step_index), r);
+        }
+        if (branchSqlCount > relRows.length) {
+          const recRows = db
+            .prepare(
+              `SELECT s.step_index, s.source, s.type, s.created_at, s.raw_text, s.fts_text, s.files_json,
+                      LENGTH(s.raw_text) AS chars, ${scoreSelect}
+               ${fromSql} ${whereSql}
+               ORDER BY s.step_index DESC
+               LIMIT ?`
+            )
+            .all(...scoreParams, ...baseParams, recCap);
+          for (const r of recRows) {
+            const idx = Number(r.step_index);
+            if (!localMap.has(idx)) {
+              localMap.set(idx, r);
+            }
+          }
+        }
+        branchRows = Array.from(localMap.values());
+      }
+    }
+
+    const scoredBranchRows = branchRows.map((row) => ({
+      row,
+      rawNeg: computeBranchNegBm25(row, ftsMatch, singleCjkChars),
+    }));
+    const branchMaxNeg = scoredBranchRows.reduce(
+      (acc, item) => (item.rawNeg > acc ? item.rawNeg : acc),
+      0
+    );
+
+    for (const { row, rawNeg } of scoredBranchRows) {
+      const stepIndex = Number(row.step_index);
+      const relNorm = branchMaxNeg > 0 ? Math.min(1, rawNeg / branchMaxNeg) : 1;
+      const existing = candidateMap.get(stepIndex);
+      if (!existing) {
+        const snippetSource = row.fts_text || row.raw_text;
+        candidateMap.set(stepIndex, {
+          step_index: stepIndex,
+          source: row.source,
+          type: row.type,
+          created_at: row.created_at,
+          chars: Number(row.chars ?? 0),
+          relNorm,
+          snippet: makeSnippet(snippetSource, highlightTerms, 280),
+          files: safeParseFilesJson(row.files_json),
+          maxStepIndex,
+        });
+      } else if (relNorm > existing.relNorm) {
+        existing.relNorm = relNorm;
+      }
+    }
+
+    if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
+      partial = true;
+      break;
+    }
+  }
+
+  const candidates = Array.from(candidateMap.values()).map((item) => ({
+    ...item,
+    matchedBranches: Math.max(1, branchCountByStep.get(item.step_index) ?? 1),
+  }));
+
+  const totalMatches = countedViaSingleBranchSql
+    ? singleBranchTotalMatches
+    : branchCountByStep.size;
+
+  return { totalMatches, partial, candidates };
+}
+
+/**
+ * Scan steps in descending step_index cursor batches using a preemptible worker thread
+ * with hard wall-clock termination on timeout.
+ */
+function executeRegexOnDb(db, params) {
+  const {
+    pattern,
+    role,
+    includeSystem,
+    afterStep,
+    beforeStep,
+    maxStepIndex,
+    deadlineAt,
+  } = params;
+
+  const baseConditions = [];
+  const baseParams = [];
+  appendCommonSqlFilters(baseConditions, baseParams, { role, includeSystem, afterStep, beforeStep }, 's');
+
+  const candidates = [];
+  let cursorStep = null;
+  let partial = false;
+  let totalMatches = 0;
+
+  while (true) {
+    if (Date.now() >= deadlineAt) {
+      partial = true;
+      break;
+    }
+
+    const batchConditions = [...baseConditions];
+    const batchParams = [...baseParams];
+    if (cursorStep !== null) {
+      batchConditions.push('s.step_index < ?');
+      batchParams.push(cursorStep);
+    }
+
+    const whereSql = batchConditions.length > 0 ? `WHERE ${batchConditions.join(' AND ')}` : '';
+    const rows = db
+      .prepare(
+        `SELECT s.step_index, s.source, s.type, s.created_at, s.raw_text, s.fts_text, s.files_json,
+                LENGTH(s.raw_text) AS chars
+         FROM steps s
+         ${whereSql}
+         ORDER BY s.step_index DESC
+         LIMIT ?`
+      )
+      .all(...batchParams, REGEX_BATCH_SIZE);
+
+    if (rows.length === 0) {
+      break;
+    }
+
+    for (let offset = 0; offset < rows.length; offset += WORKER_REGEX_CHUNK_SIZE) {
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0) {
+        partial = true;
+        break;
+      }
+
+      const chunk = rows.slice(offset, offset + WORKER_REGEX_CHUNK_SIZE);
+      const rowByStep = new Map();
+      const items = [];
+
+      for (const row of chunk) {
+        const stepIndex = Number(row.step_index);
+        cursorStep = stepIndex;
+        const searchable = includeSystem
+          ? row.raw_text
+          : (typeof row.fts_text === 'string' ? row.fts_text : '');
+        rowByStep.set(stepIndex, { row, searchable });
+        items.push({ stepIndex, text: searchable });
+      }
+
+      const batchRes = runRegexBatchInWorker(pattern, items, remainingMs);
+      if (batchRes.timedOut) {
+        partial = true;
+        break;
+      }
+
+      for (const match of batchRes.matches) {
+        const entry = rowByStep.get(match.stepIndex);
+        if (!entry) continue;
+        totalMatches += 1;
+        const { row, searchable } = entry;
+        candidates.push({
+          step_index: match.stepIndex,
+          source: row.source,
+          type: row.type,
+          created_at: row.created_at,
+          chars: Number(row.chars ?? 0),
+          relNorm: 1,
+          matchedBranches: 1,
+          snippet: makeRegexSnippet(searchable, match.index, 280),
+          files: safeParseFilesJson(row.files_json),
+          maxStepIndex,
+        });
+      }
+    }
+
+    if (partial || rows.length < REGEX_BATCH_SIZE) {
+      break;
+    }
+  }
+
+  return { totalMatches, partial, candidates };
+}
+
+function rankCandidates(candidates, { sort, limit, isCrossSession = false }) {
+  if (candidates.length === 0) return [];
+
+  const scored = candidates.map((item) => {
+    const denomStep = Math.max(1, item.maxStepIndex ?? 1);
+    const baseRelNorm = Number.isFinite(item.relNorm) ? item.relNorm : 1;
+    const branchBoost = 1 + 0.15 * Math.max(0, (item.matchedBranches ?? 1) - 1);
+    const boostedRelNorm = baseRelNorm * branchBoost;
+    const stepRecency = item.step_index / denomStep;
+    const roleBoost = getRoleBoost(item.type);
+    const sessionRankIndex = item.sessionRankIndex ?? 0;
+    const recencyWeight = isCrossSession
+      ? Math.max(0.7, 1 - sessionRankIndex * 0.05)
+      : 1;
+    const hybridScore = (0.60 * baseRelNorm + 0.32 * stepRecency + roleBoost) * branchBoost * recencyWeight;
+
+    let displayScore = hybridScore;
+    if (sort === 'recent') {
+      displayScore = isCrossSession
+        ? recencyWeight * (0.96 + 0.04 * stepRecency)
+        : stepRecency;
+    } else if (sort === 'relevance') {
+      displayScore = boostedRelNorm;
+    }
+
+    return {
+      item,
+      boostedRelNorm,
+      hybridScore,
+      updatedAtMs: item.updatedAtMs ?? 0,
+      sessionRankIndex,
+      score: Number(displayScore.toFixed(4)),
+    };
+  });
+
+  if (sort === 'recent') {
+    scored.sort((a, b) => {
+      if (isCrossSession) {
+        if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+        if (a.sessionRankIndex !== b.sessionRankIndex) return a.sessionRankIndex - b.sessionRankIndex;
+      }
+      return b.item.step_index - a.item.step_index;
+    });
+  } else if (sort === 'relevance') {
+    scored.sort((a, b) => {
+      if (b.boostedRelNorm !== a.boostedRelNorm) return b.boostedRelNorm - a.boostedRelNorm;
+      if (isCrossSession) {
+        if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+        if (a.sessionRankIndex !== b.sessionRankIndex) return a.sessionRankIndex - b.sessionRankIndex;
+      }
+      return b.item.step_index - a.item.step_index;
+    });
+  } else {
+    scored.sort((a, b) => {
+      if (b.hybridScore !== a.hybridScore) return b.hybridScore - a.hybridScore;
+      if (isCrossSession) {
+        if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+        if (a.sessionRankIndex !== b.sessionRankIndex) return a.sessionRankIndex - b.sessionRankIndex;
+      }
+      return b.item.step_index - a.item.step_index;
+    });
+  }
+
+  return scored.slice(0, limit).map(({ item, score }) => ({
+    ...(isCrossSession ? { conversation_id: item.conversation_id } : {}),
+    step_index: item.step_index,
+    source: item.source,
+    type: item.type,
+    created_at: item.created_at,
+    chars: item.chars,
+    score,
+    snippet: item.snippet,
+    files: item.files,
+  }));
+}
+
+/**
+ * Search a synced conversation transcript with 3-stage FTS5 (exact -> expanded -> relaxed)
+ * or ReDoS-safe preemptible regex scan and hybrid ranking.
+ */
+export function searchTranscript(conversationId, query, options = {}, envOpts = {}) {
+  if (typeof query !== 'string') {
+    const err = new TypeError('query must be a string');
+    err.code = 'INVALID_ARGUMENT';
+    throw err;
+  }
+
+  const validId = validateConversationId(conversationId);
+  const {
+    role,
+    sort,
+    mode,
+    expand,
+    includeSystem,
+    afterStep,
+    beforeStep,
+    limit,
+    deadlineMs,
+    hasExplicitDeadline,
+  } = parseCommonSearchOptions(options);
+
+  if (mode === 'regex') {
+    compileSafeRegex(query);
+    const opStartedAt = Date.now();
+    const effectiveDeadlineMs = hasExplicitDeadline
+      ? deadlineMs
+      : (regexWorkerReady ? DEFAULT_REGEX_DEADLINE_MS : COLD_REGEX_SINGLE_DEADLINE_MS);
+    const deadlineAt = opStartedAt + effectiveDeadlineMs;
+    const emptyRange = afterStep !== null && beforeStep !== null && afterStep > beforeStep;
+    if (!emptyRange) {
+      startRegexWorkerEarly();
+    }
+
+    const sync = syncConversationIndex(validId, { ...envOpts, deadlineAt });
+    if (!sync.found) {
+      return {
+        ok: false,
+        found: false,
+        reason: sync.reason,
+        conversationId: sync.conversationId,
+        query,
+        hits: [],
+      };
+    }
+
+    if (sync.timedOut && (!sync.dbPath || !(sync.totalSteps > 0) || Date.now() >= deadlineAt)) {
       return {
         ok: true,
         found: true,
         conversationId: sync.conversationId,
         query,
+        mode: 'regex',
+        match_mode: 'regex',
+        role,
+        sort,
+        totalSteps: sync.totalSteps ?? 0,
+        maxStepIndex: sync.maxStepIndex ?? -1,
+        totalMatches: 0,
+        partial: true,
+        hits: [],
+      };
+    }
+
+    if (emptyRange) {
+      return {
+        ok: true,
+        found: true,
+        conversationId: sync.conversationId,
+        query,
+        mode: 'regex',
+        match_mode: 'regex',
         role,
         sort,
         totalSteps: sync.totalSteps,
         maxStepIndex: sync.maxStepIndex,
         totalMatches: 0,
+        partial: Boolean(sync.timedOut),
         hits: [],
       };
     }
 
-    let candidates = [];
-    if (sort === 'recent') {
-      candidates = db
-        .prepare(
-          `SELECT s.step_index, s.source, s.type, s.created_at, s.raw_text, s.preview_text, s.files_json, ${scoreSelect}
-           ${fromSql} ${whereSql}
-           ORDER BY s.step_index DESC
-           LIMIT ?`
-        )
-        .all(...scoreParams, ...baseParams, limit);
-    } else if (sort === 'relevance') {
-      const orderSql = ftsMatch
-        ? 'ORDER BY bm25(steps_fts) ASC, s.step_index DESC'
-        : 'ORDER BY bm25_score ASC, s.step_index DESC';
-      candidates = db
-        .prepare(
-          `SELECT s.step_index, s.source, s.type, s.created_at, s.raw_text, s.preview_text, s.files_json, ${scoreSelect}
-           ${fromSql} ${whereSql}
-           ${orderSql}
-           LIMIT ?`
-        )
-        .all(...scoreParams, ...baseParams, limit);
-    } else {
-      const candidateMap = new Map();
-      const orderByRel = ftsMatch
-        ? 'ORDER BY bm25(steps_fts) ASC, s.step_index DESC'
-        : 'ORDER BY bm25_score ASC, s.step_index DESC';
+    const remainingBootMs = deadlineAt - Date.now();
+    if (remainingBootMs <= 0) {
+      return {
+        ok: true,
+        found: true,
+        conversationId: sync.conversationId,
+        query,
+        mode: 'regex',
+        match_mode: 'regex',
+        role,
+        sort,
+        totalSteps: sync.totalSteps,
+        maxStepIndex: sync.maxStepIndex,
+        totalMatches: 0,
+        partial: true,
+        hits: [],
+      };
+    }
 
-      const relRows = db
-        .prepare(
-          `SELECT s.step_index, s.source, s.type, s.created_at, s.raw_text, s.preview_text, s.files_json, ${scoreSelect}
-           ${fromSql} ${whereSql}
-           ${orderByRel}
-           LIMIT 400`
-        )
-        .all(...scoreParams, ...baseParams);
-      for (const row of relRows) {
-        candidateMap.set(Number(row.step_index), row);
+    const worker = ensureRegexWorker(remainingBootMs);
+    if (!worker || Date.now() >= deadlineAt) {
+      return {
+        ok: true,
+        found: true,
+        conversationId: sync.conversationId,
+        query,
+        mode: 'regex',
+        match_mode: 'regex',
+        role,
+        sort,
+        totalSteps: sync.totalSteps,
+        maxStepIndex: sync.maxStepIndex,
+        totalMatches: 0,
+        partial: true,
+        hits: [],
+      };
+    }
+
+    let db = null;
+    try {
+      db = new DatabaseSync(sync.dbPath);
+      configureDbPragmas(db, clampBusyTimeoutMs(deadlineAt));
+      const regexRes = executeRegexOnDb(db, {
+        pattern: query,
+        role,
+        includeSystem,
+        afterStep,
+        beforeStep,
+        maxStepIndex: sync.maxStepIndex,
+        deadlineAt,
+      });
+      const hits = rankCandidates(regexRes.candidates, { sort, limit, isCrossSession: false });
+      return {
+        ok: true,
+        found: true,
+        conversationId: sync.conversationId,
+        query,
+        mode: 'regex',
+        match_mode: 'regex',
+        role,
+        sort,
+        totalSteps: sync.totalSteps,
+        maxStepIndex: sync.maxStepIndex,
+        totalMatches: regexRes.totalMatches,
+        partial: Boolean(sync.timedOut || regexRes.partial),
+        hits,
+      };
+    } finally {
+      closeDbQuietly(db);
+      verifyAndEnforcePrivateDbFiles(sync.dbPath);
+    }
+  }
+
+  const sync = syncConversationIndex(validId, envOpts);
+  if (!sync.found) {
+    return {
+      ok: false,
+      found: false,
+      reason: sync.reason,
+      conversationId: sync.conversationId,
+      query,
+      hits: [],
+    };
+  }
+
+  const emptyRange = afterStep !== null && beforeStep !== null && afterStep > beforeStep;
+
+  const basePlan = parseSearchQueryPlan(query);
+  const branchesTruncated = Boolean(basePlan.branchesTruncated);
+
+  if (isPlanEmpty(basePlan) || emptyRange) {
+    return {
+      ok: true,
+      found: true,
+      conversationId: sync.conversationId,
+      query,
+      mode: 'fts',
+      match_mode: 'exact',
+      ...(branchesTruncated ? { branches_truncated: true } : {}),
+      role,
+      sort,
+      totalSteps: sync.totalSteps,
+      maxStepIndex: sync.maxStepIndex,
+      totalMatches: 0,
+      hits: [],
+    };
+  }
+
+  let db = null;
+  try {
+    db = new DatabaseSync(sync.dbPath);
+    configureDbPragmas(db);
+
+    const commonExecOpts = {
+      role,
+      includeSystem,
+      afterStep,
+      beforeStep,
+      sort,
+      maxStepIndex: sync.maxStepIndex,
+      candidateLimit: limit,
+    };
+
+    let matchMode = 'exact';
+    let expandedTerms = [];
+    let attemptedExpandedTerms = [];
+    let execRes = executeFtsPlanOnDb(db, basePlan, {
+      ...commonExecOpts,
+      isExpanded: false,
+    });
+    let anyPartial = Boolean(execRes.partial);
+
+    if (execRes.totalMatches === 0 && expand) {
+      const expandedPlan = buildExpandedQueryPlan(basePlan);
+      if (expandedPlan.canExpand) {
+        attemptedExpandedTerms = expandedPlan.expandedTerms;
+        execRes = executeFtsPlanOnDb(db, expandedPlan, {
+          ...commonExecOpts,
+          isExpanded: true,
+        });
+        anyPartial = anyPartial || Boolean(execRes.partial);
+        if (execRes.totalMatches > 0) {
+          matchMode = 'expanded';
+          expandedTerms = attemptedExpandedTerms;
+        }
       }
 
-      if (totalMatches > relRows.length) {
-        const recRows = db
-          .prepare(
-            `SELECT s.step_index, s.source, s.type, s.created_at, s.raw_text, s.preview_text, s.files_json, ${scoreSelect}
-             ${fromSql} ${whereSql}
-             ORDER BY s.step_index DESC
-             LIMIT 200`
-          )
-          .all(...scoreParams, ...baseParams);
-        for (const row of recRows) {
-          if (!candidateMap.has(Number(row.step_index))) {
-            candidateMap.set(Number(row.step_index), row);
+      if (execRes.totalMatches === 0) {
+        const relaxedPlan = buildRelaxedQueryPlan(basePlan);
+        if (relaxedPlan.canRelax) {
+          execRes = executeFtsPlanOnDb(db, relaxedPlan, {
+            ...commonExecOpts,
+            isExpanded: false,
+          });
+          anyPartial = anyPartial || Boolean(execRes.partial);
+          if (execRes.totalMatches > 0) {
+            matchMode = 'relaxed';
+            expandedTerms = [];
           }
         }
       }
-
-      candidates = Array.from(candidateMap.values());
     }
 
-    const denomStep = Math.max(1, sync.maxStepIndex);
-    const scored = candidates.map((row) => {
-      let negBm25;
-      if (ftsMatch) {
-        negBm25 = -Number(row.bm25_score ?? 0);
-        if (!Number.isFinite(negBm25) || negBm25 < 0) negBm25 = 0;
-      } else {
-        let hitsCount = 0;
-        for (const ch of singleCjkChars) {
-          hitsCount += countOccurrences(row.raw_text, ch);
-        }
-        negBm25 = hitsCount;
-      }
-      return { row, negBm25 };
-    });
-
-    const maxNeg = scored.reduce((acc, item) => (item.negBm25 > acc ? item.negBm25 : acc), 0);
-
-    const ranked = scored.map(({ row, negBm25 }) => {
-      const stepIndex = Number(row.step_index);
-      const relNorm = maxNeg > 0 ? Math.min(1, negBm25 / maxNeg) : 1;
-      const recency = stepIndex / denomStep;
-      const roleBoost = getRoleBoost(row.type);
-      const hybridScore = 0.60 * relNorm + 0.32 * recency + roleBoost;
-
-      let displayScore = hybridScore;
-      if (sort === 'recent') displayScore = recency;
-      else if (sort === 'relevance') displayScore = relNorm;
-
-      return {
-        step_index: stepIndex,
-        source: row.source,
-        type: row.type,
-        created_at: row.created_at,
-        score: Number(displayScore.toFixed(4)),
-        negBm25,
-        hybridScore,
-        snippet: makeSnippet(row.raw_text, highlightTerms, 280),
-        files: safeParseFilesJson(row.files_json),
-      };
-    });
-
-    if (sort === 'recent') {
-      ranked.sort((a, b) => b.step_index - a.step_index);
-    } else if (sort === 'relevance') {
-      ranked.sort((a, b) => {
-        if (b.negBm25 !== a.negBm25) return b.negBm25 - a.negBm25;
-        return b.step_index - a.step_index;
-      });
-    } else {
-      ranked.sort((a, b) => {
-        if (b.hybridScore !== a.hybridScore) return b.hybridScore - a.hybridScore;
-        return b.step_index - a.step_index;
-      });
+    if (execRes.totalMatches === 0) {
+      matchMode = 'exact';
+      expandedTerms = attemptedExpandedTerms;
     }
 
-    const hits = ranked.slice(0, limit).map(({ negBm25: _n, hybridScore: _h, ...hit }) => hit);
+    const hits = rankCandidates(execRes.candidates, { sort, limit, isCrossSession: false });
 
     return {
       ok: true,
       found: true,
       conversationId: sync.conversationId,
       query,
+      mode: 'fts',
+      match_mode: matchMode,
+      ...(expandedTerms.length > 0 ? { expanded_terms: expandedTerms } : {}),
+      ...(branchesTruncated ? { branches_truncated: true } : {}),
+      ...(anyPartial ? { partial: true } : {}),
       role,
       sort,
       totalSteps: sync.totalSteps,
       maxStepIndex: sync.maxStepIndex,
-      totalMatches,
+      totalMatches: execRes.totalMatches,
       hits,
     };
   } finally {
     closeDbQuietly(db);
     verifyAndEnforcePrivateDbFiles(sync.dbPath);
   }
+}
+
+/**
+ * Quickly check whether a conversation's SQLite cache already exists in read-only mode
+ * and is warm (matching current schema_version, dev/ino, and <= 2 MiB append delta)
+ * without parsing the JSONL file or creating empty cache files.
+ */
+function isWarmCacheUpToDate(conversationId, envOpts = {}, deadlineAt = Infinity) {
+  if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
+    return false;
+  }
+
+  const validId = validateConversationId(conversationId);
+  assertCacheOutsideBrainDir(resolveCacheDir(envOpts), resolveBrainDir(envOpts));
+  const dbPath = resolveCacheDbPath(validId, envOpts);
+
+  const dbStat = assertNotSymlinkIfExists(dbPath);
+  assertNotSymlinkIfExists(`${dbPath}-wal`);
+  assertNotSymlinkIfExists(`${dbPath}-shm`);
+  if (!dbStat || !dbStat.isFile() || dbStat.size === 0) {
+    return false;
+  }
+
+  const openedSource = openTranscriptReadOnly(validId, envOpts);
+  if (!openedSource.found) {
+    return false;
+  }
+
+  let db = null;
+  try {
+    const stat = openedSource.stat;
+    const fileSize = Number(stat.size);
+    const sourceDev = String(stat.dev);
+    const sourceIno = String(stat.ino);
+    const mtimeNs = String(stat.mtimeNs);
+
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec(`PRAGMA busy_timeout = ${clampBusyTimeoutMs(deadlineAt)};`);
+    const { hasCompleteSchema, meta } = readSchemaAndMeta(db);
+    if (!hasCompleteSchema) return false;
+    if (meta.schema_version !== SCHEMA_VERSION) return false;
+    if (meta.source_file !== openedSource.filename) return false;
+    if (meta.source_path !== openedSource.path) return false;
+    if (meta.source_dev !== sourceDev) return false;
+    if (meta.source_ino !== sourceIno) return false;
+
+    const savedByteOffset = Number.parseInt(meta.byte_offset ?? '', 10);
+    if (!Number.isInteger(savedByteOffset) || savedByteOffset < 0) return false;
+    if (fileSize < savedByteOffset) return false;
+    if (fileSize === savedByteOffset && meta.source_mtime_ns !== mtimeNs) return false;
+
+    const deltaBytes = fileSize - savedByteOffset;
+    if (deltaBytes > WARM_LARGE_DELTA_BYTES) return false;
+
+    if (savedByteOffset > 0 && meta.prefix_sha256) {
+      const currentSig = computeOffsetFingerprint(openedSource.fd, savedByteOffset);
+      if (currentSig !== meta.prefix_sha256) return false;
+    }
+
+    return true;
+  } catch (err) {
+    if (err && (err.errcode === 14 || isGenuineCorruptionError(err))) {
+      return false;
+    }
+    throw err;
+  } finally {
+    try {
+      closeSync(openedSource.fd);
+    } catch {
+      // Ignore close errors
+    }
+    closeDbQuietly(db);
+  }
+}
+
+function normalizeSessionCandidatesRelNorm(candidates) {
+  const maxRel = candidates.reduce((acc, item) => (item.relNorm > acc ? item.relNorm : acc), 0);
+  if (maxRel <= 0 || maxRel === 1) return candidates;
+  return candidates.map((item) => ({
+    ...item,
+    relNorm: Math.min(1, item.relNorm / maxRel),
+  }));
+}
+
+/**
+ * Search across recent Antigravity conversation sessions with global staging,
+ * single-FD 25 MiB cold-file guard, and bounded wall-clock budgets.
+ */
+export function searchAcrossSessions(query, options = {}, envOpts = {}) {
+  if (typeof query !== 'string') {
+    const err = new TypeError('query must be a string');
+    err.code = 'INVALID_ARGUMENT';
+    throw err;
+  }
+
+  const opts = assertPlainOptions(options);
+  const {
+    role,
+    sort,
+    mode,
+    expand,
+    includeSystem,
+    limit,
+  } = parseCommonSearchOptions({
+    role: opts.role,
+    sort: opts.sort,
+    mode: opts.mode,
+    expand: opts.expand,
+    include_system: opts.include_system,
+    limit: opts.limit,
+  });
+
+  const rawMaxSessions = opts.max_sessions ?? 6;
+  if (!Number.isInteger(rawMaxSessions) || rawMaxSessions < 1) {
+    throw makeCodedError('max_sessions must be a positive integer', 'INVALID_ARGUMENT');
+  }
+  const maxSessions = Math.min(15, rawMaxSessions);
+
+  let workspace;
+  if (opts.workspace !== undefined && opts.workspace !== null) {
+    if (typeof opts.workspace !== 'string') {
+      throw makeCodedError('workspace must be a string', 'INVALID_ARGUMENT');
+    }
+    if (opts.workspace.includes('\0')) {
+      throw makeCodedError('workspace must not contain NUL bytes', 'INVALID_ARGUMENT');
+    }
+    workspace = opts.workspace;
+  }
+
+  let basePlan = null;
+  let branchesTruncated = false;
+  if (mode === 'regex') {
+    compileSafeRegex(query);
+  } else {
+    basePlan = parseSearchQueryPlan(query);
+    branchesTruncated = Boolean(basePlan.branchesTruncated);
+    if (isPlanEmpty(basePlan)) {
+      return {
+        ok: true,
+        found: true,
+        cross_session: true,
+        query,
+        mode: 'fts',
+        match_mode: 'exact',
+        ...(branchesTruncated ? { branches_truncated: true } : {}),
+        role,
+        sort,
+        sessions_searched: 0,
+        skipped_large: 0,
+        partial: false,
+        totalMatches: 0,
+        hits: [],
+      };
+    }
+  }
+
+  const startedAt = Date.now();
+  const totalDeadlineMs = mode === 'regex'
+    ? (regexWorkerReady ? CROSS_SESSION_REGEX_DEADLINE_MS : COLD_REGEX_CROSS_DEADLINE_MS)
+    : CROSS_SESSION_FTS_DEADLINE_MS;
+  const deadlineAt = startedAt + totalDeadlineMs;
+
+  if (mode === 'regex') {
+    startRegexWorkerEarly();
+  }
+
+  const listed = listRecentSessions(
+    {
+      limit: maxSessions,
+      ...(workspace !== undefined ? { workspace } : {}),
+      include_empty: false,
+    },
+    envOpts
+  );
+
+  let partial = Boolean(listed.partial);
+  let skippedLarge = 0;
+
+  if (mode === 'regex') {
+    let sessionsSearched = 0;
+    let totalMatches = 0;
+    const allCandidates = [];
+
+    if (listed.sessions.length > 0) {
+      const bootRemaining = deadlineAt - Date.now();
+      const worker = bootRemaining > 0
+        ? ensureRegexWorker(bootRemaining)
+        : null;
+      if (!worker || Date.now() >= deadlineAt) {
+        partial = true;
+      } else {
+        for (let i = 0; i < listed.sessions.length; i += 1) {
+          if (Date.now() >= deadlineAt) {
+            partial = true;
+            break;
+          }
+          const session = listed.sessions[i];
+          let db = null;
+          let lastDbPath = null;
+          try {
+            if (session.size_bytes > LARGE_COLD_SESSION_BYTES && !isWarmCacheUpToDate(session.conversation_id, envOpts, deadlineAt)) {
+              skippedLarge += 1;
+              partial = true;
+              continue;
+            }
+
+            const sync = syncConversationIndex(session.conversation_id, {
+              ...envOpts,
+              maxColdBytes: LARGE_COLD_SESSION_BYTES,
+              deadlineAt,
+            });
+            if (!sync.found) continue;
+            if (sync.skippedLarge) {
+              skippedLarge += 1;
+              partial = true;
+              continue;
+            }
+            if (sync.timedOut) {
+              partial = true;
+              break;
+            }
+
+            const remainingMs = deadlineAt - Date.now();
+            if (remainingMs <= 0) {
+              partial = true;
+              break;
+            }
+
+            const remainingSessions = Math.max(1, listed.sessions.length - i);
+            const sliceMs = Math.max(15, Math.floor(remainingMs / remainingSessions));
+            const sessionDeadlineAt = Math.min(deadlineAt, Date.now() + sliceMs);
+
+            lastDbPath = sync.dbPath;
+            db = new DatabaseSync(sync.dbPath);
+            configureDbPragmas(db, clampBusyTimeoutMs(sessionDeadlineAt));
+            const regexRes = executeRegexOnDb(db, {
+              pattern: query,
+              role,
+              includeSystem,
+              afterStep: null,
+              beforeStep: null,
+              maxStepIndex: sync.maxStepIndex,
+              deadlineAt: sessionDeadlineAt,
+            });
+            sessionsSearched += 1;
+            if (regexRes.partial) {
+              partial = true;
+            }
+            totalMatches += regexRes.totalMatches;
+            const parsedTime = Date.parse(session.updated_at);
+            const updatedAtMs = Number.isFinite(parsedTime) ? parsedTime : (sync.mtimeMs ?? 0);
+            const normCands = normalizeSessionCandidatesRelNorm(regexRes.candidates);
+            for (const cand of normCands) {
+              allCandidates.push({
+                ...cand,
+                conversation_id: session.conversation_id,
+                sessionRankIndex: i,
+                updatedAtMs,
+              });
+            }
+          } catch (err) {
+            if (err && err.code === 'CACHE_BRAIN_OVERLAP') {
+              throw err;
+            }
+            partial = true;
+          } finally {
+            closeDbQuietly(db);
+            if (lastDbPath) {
+              verifyAndEnforcePrivateDbFiles(lastDbPath);
+            }
+          }
+        }
+      }
+    }
+
+    const hits = rankCandidates(allCandidates, { sort, limit, isCrossSession: true });
+    return {
+      ok: true,
+      found: true,
+      cross_session: true,
+      query,
+      mode: 'regex',
+      match_mode: 'regex',
+      role,
+      sort,
+      sessions_searched: sessionsSearched,
+      skipped_large: skippedLarge,
+      partial,
+      totalMatches,
+      hits,
+    };
+  }
+
+  // FTS mode: sync candidate sessions first, then enforce global Stage 1 -> Stage 2 -> Stage 3
+  const syncedSessions = [];
+  for (let i = 0; i < listed.sessions.length; i += 1) {
+    if (Date.now() >= deadlineAt) {
+      partial = true;
+      break;
+    }
+    const session = listed.sessions[i];
+    try {
+      if (session.size_bytes > LARGE_COLD_SESSION_BYTES && !isWarmCacheUpToDate(session.conversation_id, envOpts, deadlineAt)) {
+        skippedLarge += 1;
+        partial = true;
+        continue;
+      }
+      const sync = syncConversationIndex(session.conversation_id, {
+        ...envOpts,
+        maxColdBytes: LARGE_COLD_SESSION_BYTES,
+        deadlineAt,
+      });
+      if (!sync.found) continue;
+      if (sync.skippedLarge) {
+        skippedLarge += 1;
+        partial = true;
+        continue;
+      }
+      if (sync.timedOut) {
+        partial = true;
+        break;
+      }
+      const parsedTime = Date.parse(session.updated_at);
+      const updatedAtMs = Number.isFinite(parsedTime) ? parsedTime : (sync.mtimeMs ?? 0);
+      syncedSessions.push({
+        session,
+        sync,
+        sessionRankIndex: i,
+        updatedAtMs,
+      });
+    } catch (err) {
+      if (err && err.code === 'CACHE_BRAIN_OVERLAP') {
+        throw err;
+      }
+      partial = true;
+    }
+  }
+
+  const searchedSessionIds = new Set();
+  const perSessionCandidateCap = Math.max(limit, 12);
+
+  const runStageAcrossSynced = (plan, isExpanded) => {
+    let stageTotalMatches = 0;
+    const stageCandidates = [];
+    for (const entry of syncedSessions) {
+      if (Date.now() >= deadlineAt) {
+        partial = true;
+        break;
+      }
+      let db = null;
+      try {
+        db = new DatabaseSync(entry.sync.dbPath);
+        configureDbPragmas(db, clampBusyTimeoutMs(deadlineAt));
+        const res = executeFtsPlanOnDb(db, plan, {
+          role,
+          includeSystem,
+          afterStep: null,
+          beforeStep: null,
+          sort,
+          maxStepIndex: entry.sync.maxStepIndex,
+          candidateLimit: perSessionCandidateCap,
+          isExpanded,
+          deadlineAt,
+        });
+        searchedSessionIds.add(entry.session.conversation_id);
+        if (res.partial) {
+          partial = true;
+        }
+        stageTotalMatches += res.totalMatches;
+        const normCands = normalizeSessionCandidatesRelNorm(res.candidates);
+        for (const cand of normCands) {
+          stageCandidates.push({
+            ...cand,
+            conversation_id: entry.session.conversation_id,
+            sessionRankIndex: entry.sessionRankIndex,
+            updatedAtMs: entry.updatedAtMs,
+          });
+        }
+      } catch (err) {
+        if (err && err.code === 'CACHE_BRAIN_OVERLAP') {
+          throw err;
+        }
+        partial = true;
+      } finally {
+        closeDbQuietly(db);
+        verifyAndEnforcePrivateDbFiles(entry.sync.dbPath);
+      }
+    }
+    return { totalMatches: stageTotalMatches, candidates: stageCandidates };
+  };
+
+  let matchMode = 'exact';
+  let expandedTerms = [];
+  let attemptedExpandedTerms = [];
+  let stageRes = runStageAcrossSynced(basePlan, false);
+
+  if (stageRes.totalMatches === 0 && expand && syncedSessions.length > 0) {
+    const expandedPlan = buildExpandedQueryPlan(basePlan);
+    if (expandedPlan.canExpand) {
+      if (Date.now() >= deadlineAt) {
+        partial = true;
+      } else {
+        attemptedExpandedTerms = expandedPlan.expandedTerms;
+        stageRes = runStageAcrossSynced(expandedPlan, true);
+        if (stageRes.totalMatches > 0) {
+          matchMode = 'expanded';
+          expandedTerms = attemptedExpandedTerms;
+        }
+      }
+    }
+
+    if (stageRes.totalMatches === 0) {
+      const relaxedPlan = buildRelaxedQueryPlan(basePlan);
+      if (relaxedPlan.canRelax) {
+        if (Date.now() >= deadlineAt) {
+          partial = true;
+        } else {
+          stageRes = runStageAcrossSynced(relaxedPlan, false);
+          if (stageRes.totalMatches > 0) {
+            matchMode = 'relaxed';
+            expandedTerms = [];
+          }
+        }
+      }
+    }
+  }
+
+  if (stageRes.totalMatches === 0) {
+    matchMode = 'exact';
+    expandedTerms = attemptedExpandedTerms;
+  }
+
+  const hits = rankCandidates(stageRes.candidates, { sort, limit, isCrossSession: true });
+
+  return {
+    ok: true,
+    found: true,
+    cross_session: true,
+    query,
+    mode: 'fts',
+    match_mode: matchMode,
+    ...(expandedTerms.length > 0 ? { expanded_terms: expandedTerms } : {}),
+    ...(branchesTruncated ? { branches_truncated: true } : {}),
+    role,
+    sort,
+    sessions_searched: searchedSessionIds.size,
+    skipped_large: skippedLarge,
+    partial,
+    totalMatches: stageRes.totalMatches,
+    hits,
+  };
 }
 
 function truncateContentFairly(text, cap) {
@@ -966,22 +2388,54 @@ function truncateContentFairly(text, cap) {
 }
 
 /**
- * Read a bounded range of steps [startStep..endStep] with fair character-budget truncation.
+ * Read a bounded range of steps [startStep..endStep] or around_step +/- window
+ * with fair character-budget truncation and full step char counts.
  */
 export function readTranscriptSteps(conversationId, startStep, endStep, options = {}, envOpts = {}) {
-  if (!Number.isInteger(startStep) || startStep < 0) {
-    throw new Error('start_step must be a non-negative integer');
-  }
-  if (!Number.isInteger(endStep) || endStep < 0) {
-    throw new Error('end_step must be a non-negative integer');
-  }
-  if (startStep > endStep) {
-    throw new Error('start_step must be <= end_step');
+  const opts = assertPlainOptions(options);
+  const hasRangeArgs =
+    (startStep !== undefined && startStep !== null)
+    || (endStep !== undefined && endStep !== null);
+  const hasAroundArg = opts.around_step !== undefined;
+  const hasWindowArg = opts.window !== undefined;
+
+  let resolvedStart;
+  let resolvedEnd;
+  let windowSize;
+
+  if (hasAroundArg) {
+    if (hasRangeArgs) {
+      throw makeCodedError('Cannot specify both start_step/end_step and around_step', 'INVALID_ARGUMENT');
+    }
+    if (!Number.isInteger(opts.around_step) || opts.around_step < 0) {
+      throw makeCodedError('around_step must be a non-negative integer', 'INVALID_ARGUMENT');
+    }
+    windowSize = opts.window === undefined ? DEFAULT_AROUND_WINDOW : opts.window;
+    if (!Number.isInteger(windowSize) || windowSize < 0 || windowSize > MAX_AROUND_WINDOW) {
+      throw makeCodedError(`window must be an integer between 0 and ${MAX_AROUND_WINDOW}`, 'INVALID_ARGUMENT');
+    }
+    resolvedStart = Math.max(0, opts.around_step - windowSize);
+    resolvedEnd = opts.around_step + windowSize;
+  } else {
+    if (hasWindowArg) {
+      throw makeCodedError('window requires around_step', 'INVALID_ARGUMENT');
+    }
+    if (!Number.isInteger(startStep) || startStep < 0) {
+      throw makeCodedError('start_step must be a non-negative integer', 'INVALID_ARGUMENT');
+    }
+    if (!Number.isInteger(endStep) || endStep < 0) {
+      throw makeCodedError('end_step must be a non-negative integer', 'INVALID_ARGUMENT');
+    }
+    if (startStep > endStep) {
+      throw makeCodedError('start_step must be <= end_step', 'INVALID_ARGUMENT');
+    }
+    resolvedStart = startStep;
+    resolvedEnd = endStep;
   }
 
-  const rawMaxChars = options.max_chars ?? 3200;
+  const rawMaxChars = opts.max_chars ?? 3200;
   if (!Number.isInteger(rawMaxChars) || rawMaxChars < 200 || rawMaxChars > 3800) {
-    throw new Error('max_chars must be an integer between 200 and 3800');
+    throw makeCodedError('max_chars must be an integer between 200 and 3800', 'INVALID_ARGUMENT');
   }
 
   const sync = syncConversationIndex(conversationId, envOpts);
@@ -991,8 +2445,9 @@ export function readTranscriptSteps(conversationId, startStep, endStep, options 
       found: false,
       reason: sync.reason,
       conversationId: sync.conversationId,
-      startStep,
-      endStep,
+      startStep: resolvedStart,
+      endStep: resolvedEnd,
+      ...(hasAroundArg ? { around_step: opts.around_step, window: windowSize } : {}),
       steps: [],
     };
   }
@@ -1004,21 +2459,23 @@ export function readTranscriptSteps(conversationId, startStep, endStep, options 
 
     const rows = db
       .prepare(
-        `SELECT step_index, source, type, created_at, raw_text, files_json
+        `SELECT step_index, source, type, created_at, raw_text, files_json,
+                LENGTH(raw_text) AS chars
          FROM steps
          WHERE step_index BETWEEN ? AND ?
          ORDER BY step_index ASC
          LIMIT ?`
       )
-      .all(startStep, endStep, MAX_READ_STEPS_RETURN + 1);
+      .all(resolvedStart, resolvedEnd, MAX_READ_STEPS_RETURN + 1);
 
     if (rows.length === 0) {
       return {
         ok: true,
         found: true,
         conversationId: sync.conversationId,
-        startStep,
-        endStep,
+        startStep: resolvedStart,
+        endStep: resolvedEnd,
+        ...(hasAroundArg ? { around_step: opts.around_step, window: windowSize } : {}),
         totalSteps: sync.totalSteps,
         maxStepIndex: sync.maxStepIndex,
         maxChars: rawMaxChars,
@@ -1069,6 +2526,7 @@ export function readTranscriptSteps(conversationId, startStep, endStep, options 
         source: row.source,
         type: row.type,
         created_at: row.created_at,
+        chars: Number(row.chars ?? 0),
         content: clipped.text,
         files: safeParseFilesJson(row.files_json),
         truncated: clipped.truncated,
@@ -1079,8 +2537,9 @@ export function readTranscriptSteps(conversationId, startStep, endStep, options 
       ok: true,
       found: true,
       conversationId: sync.conversationId,
-      startStep,
-      endStep,
+      startStep: resolvedStart,
+      endStep: resolvedEnd,
+      ...(hasAroundArg ? { around_step: opts.around_step, window: windowSize } : {}),
       totalSteps: sync.totalSteps,
       maxStepIndex: sync.maxStepIndex,
       maxChars: rawMaxChars,
@@ -1098,16 +2557,25 @@ export function readTranscriptSteps(conversationId, startStep, endStep, options 
  * Return recent high-level timeline entries for a conversation transcript.
  */
 export function getTranscriptTimeline(conversationId, options = {}, envOpts = {}) {
-  const kind = options.kind ?? 'all';
-  if (!VALID_TIMELINE_KINDS.has(kind)) {
-    throw new Error(`Invalid timeline kind: ${kind}`);
+  const opts = assertPlainOptions(options);
+  const kind = opts.kind ?? 'all';
+  if (typeof kind !== 'string' || !VALID_TIMELINE_KINDS.has(kind)) {
+    throw makeCodedError(`Invalid timeline kind: ${kind}`, 'INVALID_ARGUMENT');
   }
 
-  const rawLimit = options.limit ?? 20;
+  const rawLimit = opts.limit ?? 20;
   if (!Number.isInteger(rawLimit) || rawLimit < 1) {
-    throw new Error('limit must be a positive integer');
+    throw makeCodedError('limit must be a positive integer', 'INVALID_ARGUMENT');
   }
   const limit = Math.min(50, rawLimit);
+
+  let includeSystem = false;
+  if (opts.include_system !== undefined) {
+    if (typeof opts.include_system !== 'boolean') {
+      throw makeCodedError('include_system must be a boolean', 'INVALID_ARGUMENT');
+    }
+    includeSystem = opts.include_system;
+  }
 
   const sync = syncConversationIndex(conversationId, envOpts);
   if (!sync.found) {
@@ -1127,16 +2595,21 @@ export function getTranscriptTimeline(conversationId, options = {}, envOpts = {}
     db = new DatabaseSync(sync.dbPath);
     configureDbPragmas(db);
 
-    let whereSql = '';
+    const conditions = [];
     if (kind === 'user') {
-      whereSql = "WHERE (UPPER(type) = 'USER_INPUT' OR (LOWER(source) = 'user' AND UPPER(type) NOT IN ('GENERIC', 'SYSTEM_MESSAGE', 'CHECKPOINT', 'ERROR_MESSAGE', 'TOOL_CALL', 'TOOL_RESULT')))";
+      conditions.push("(UPPER(type) = 'USER_INPUT' OR (LOWER(source) = 'user' AND UPPER(type) NOT IN ('GENERIC', 'SYSTEM_MESSAGE', 'CHECKPOINT', 'ERROR_MESSAGE', 'TOOL_CALL', 'TOOL_RESULT')))");
     } else if (kind === 'files') {
-      whereSql = "WHERE files_json != '[]' AND files_json != ''";
+      conditions.push("files_json != '[]' AND files_json != ''");
     }
+    if (!includeSystem && kind !== 'user') {
+      conditions.push('is_noise = 0');
+    }
+    const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
     const rows = db
       .prepare(
-        `SELECT step_index, created_at, source, type, preview_text, files_json
+        `SELECT step_index, created_at, source, type, preview_text, files_json,
+                LENGTH(raw_text) AS chars
          FROM steps
          ${whereSql}
          ORDER BY step_index DESC
@@ -1157,6 +2630,7 @@ export function getTranscriptTimeline(conversationId, options = {}, envOpts = {}
         created_at: row.created_at,
         source: row.source,
         type: row.type,
+        chars: Number(row.chars ?? 0),
         summary,
         files: safeParseFilesJson(row.files_json),
       };

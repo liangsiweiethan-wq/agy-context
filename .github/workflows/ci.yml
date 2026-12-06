@@ -62,12 +62,22 @@ jobs:
               'src/paths.mjs',
               'src/tokenizer.mjs',
               'src/extractor.mjs',
+              'src/synonyms.mjs',
+              'src/sessions.mjs',
+              'src/regex-worker.mjs',
               'src/store.mjs',
               'src/tools.mjs',
               'src/mcp-server.mjs',
             ]) {
               assert.equal(existsSync(join(targetDir, rel)), true, `Expected installed file: ${rel}`);
             }
+
+            const installedVersion = execFileSync(
+              process.execPath,
+              [join(targetDir, 'src', 'mcp-server.mjs'), '--version'],
+              { encoding: 'utf8' },
+            ).trim();
+            assert.equal(installedVersion, '1.1.0', `Expected installed mcp-server version 1.1.0, got ${installedVersion}`);
 
             for (const excluded of ['.git', '.github', 'scripts', 'test', 'node_modules']) {
               assert.equal(existsSync(join(targetDir, excluded)), false, `Unexpected non-runtime entry: ${excluded}`);

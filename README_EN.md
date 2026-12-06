@@ -2,73 +2,101 @@
 
 [简体中文](./README.md) | [Security & Privacy](./SECURITY.md) | [Changelog](./CHANGELOG.md)
 
-A zero-dependency, strictly read-only local MCP plugin for Antigravity powered by Node.js built-in `node:sqlite` (SQLite FTS5). It maintains per-conversation incremental byte-offset FTS5 indexes with bilingual Chinese/English search and a hard `<= 4096` UTF-8 byte response cap so agents can recall prior decisions, error codes, file paths, and tool actions on demand without bloating the context window.
+A zero-dependency, strictly read-only local MCP plugin for Antigravity powered by Node.js built-in `node:sqlite` (SQLite FTS5). It maintains per-conversation incremental byte-offset FTS5 indexes with bilingual Chinese/English search, automatic synonym expansion, ReDoS-safe regex search, cross-session querying, and a hard `<= 4096` UTF-8 byte response cap so agents can recall prior decisions, error codes, file paths, and tool actions on demand without bloating the context window.
 
 ---
 
 ## Key Features
 
-### 1. Strictly Read-Only Incremental Byte-Offset SQLite FTS5 Indexer
+### 1. Strictly Read-Only Incremental Byte-Offset SQLite FTS5 Indexer (Schema v4)
 
-- **Strictly Read-Only Source Access**: Opens Antigravity transcript logs read-only via `openSync(source.path, O_RDONLY | O_NOFOLLOW)` + `fstatSync` `dev`/`ino` verification and streams in bounded 256 KiB chunks — never writes, modifies, truncates, or locks any file inside `brain/`.
+- **Strictly Read-Only Source Access**: Opens Antigravity transcript logs read-only via `openSync(source.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` (on POSIX, rejecting symlinks at `open` and preventing named-pipe/FIFO blocking) + `fstatSync` `dev`/`ino` verification and streams in bounded 256 KiB chunks — never writes, modifies, truncates, or locks any file inside `brain/`.
 - **Primary + Fallback Source Handling**: Reads `transcript_full.jsonl` when present, falls back to `transcript.jsonl` if absent, and automatically rebuilds the cache when switching from `transcript.jsonl` to `transcript_full.jsonl`.
-- **Incremental Append & Partial-Write Safety**: Persists `byte_offset`, `source_dev`, `source_ino`, `source_mtime_ns`, `prefix_sha256`, `file_size`, and `schema_version` (`'2'`) in `<dataDir>/cache/<conversation_id>.sqlite`. Subsequent calls parse only newly appended bytes while stopping before any incomplete trailing JSONL line during in-flight writes.
-- **Automatic Self-Healing Rebuild**: Detects log truncation/shrink (`fileSize < savedByteOffset`), content fingerprint/inode changes (`prefix_sha256`, `source_dev`, `source_ino`), same-size `mtimeNs` changes, source file switches, or genuine SQLite corruption and rebuilds cleanly (never deleting caches on transient `SQLITE_BUSY` or permission errors).
+- **Incremental Append & Partial-Write Safety**: Persists `byte_offset`, `source_dev`, `source_ino`, `source_mtime_ns`, `prefix_sha256`, `file_size`, and `schema_version` (`'4'`) in `<dataDir>/cache/<conversation_id>.sqlite`. Subsequent calls parse only newly appended bytes while stopping before any incomplete trailing JSONL line during in-flight writes.
+- **Automatic Self-Healing Rebuild**: Detects log truncation/shrink (`fileSize < savedByteOffset`), content fingerprint/inode changes (`prefix_sha256`, `source_dev`, `source_ino`), same-size `mtimeNs` changes, source file switches, schema upgrades (e.g. v2/v3 -> v4), or genuine SQLite corruption and rebuilds cleanly (never deleting caches on transient `SQLITE_BUSY` or permission errors).
 
-### 2. Bilingual Chinese + English Search & Hybrid Ranking
+### 2. Bilingual Search, Explicit `OR`, Synonym Expansion & ReDoS-Safe Regex
 
-- **Exact Code, Error Code & Path Matching**: Indexes FTS5 `unicode61` text segmented at CJK boundaries so no-space mixed queries (e.g., `"我们使用SQLite数据库"`, `"修复ECONNREFUSED错误"`) as well as identifiers (`byte_offset`, `ECONNREFUSED`, `src/auth/token-store.mjs`) match reliably. Every query clause is strictly double-quoted (`raw_text:"..."`, `cjk_bigrams:"..."`) to prevent FTS5 syntax errors or operator injection from `-`, `/`, `.`, `:`, or `AND`/`OR`/`NOT`/`NEAR`.
-- **CJK Bigram + Phrase & Single-Char Accuracy**: Extracts Han, Hiragana, Katakana, and Hangul runs into overlapping 2-grams (`cjk_bigrams`) while enforcing `INSTR()` checks for single characters and CJK runs `>= 3` chars — delivering accurate multi-character matching (e.g., `"压缩"`, `"报错"`, `"增量索引"`, `"テスト"`, `"인덱스"`) without false matches across punctuation (`"甲乙，乙丙"` vs `"甲乙丙"`) or non-adjacent chars.
+- **Exact Code, Error Code & Path Matching**: Indexes FTS5 `unicode61` text segmented at CJK boundaries so no-space mixed queries (e.g., `"我们使用SQLite数据库"`, `"修复ECONNREFUSED错误"`) as well as identifiers (`byte_offset`, `ECONNREFUSED`, `src/auth/token-store.mjs`) match reliably. Every query clause is strictly double-quoted (`raw_text:"..."`, `cjk_bigrams:"..."`) to prevent FTS5 syntax errors or operator injection from `-`, `/`, `.`, `:`, or `AND`/`NOT`/`NEAR`.
+- **Explicit Uppercase `OR` Multi-Branch Search**: Standalone uppercase `OR` outside balanced double quotes splits into up to 8 deduplicated independent FTS5 branches (truncating extras with `branches_truncated: true` rather than falling back to literal `AND "OR"`), merging hits with a `+15% * (matchedBranches - 1)` boost; double quotes protect `OR` from splitting (space-separated ASCII tokens within a branch match via FTS5 `AND` term matching, and lowercase `or` / literal `"NOT AND OR"` likewise remain literal terms).
+- **CJK Bigram + Phrase & Single-Char Accuracy**: Extracts Han, Hiragana, Katakana (including long-vowel marks `ー`/`ｰ`), and Hangul runs into overlapping 2-grams (`cjk_bigrams`) while enforcing exact checks for single characters and CJK runs `>= 3` chars — delivering accurate multi-character matching (e.g., `"压缩"`, `"报错"`, `"增量索引"`, `"テスト"`, `"인덱스"`) without false matches across punctuation (`"甲乙，乙丙"` vs `"甲乙丙"`) or non-adjacent chars.
+- **3-Stage Zero-Hit Fallback Pipeline (`expand: true` default)**:
+  - **Stage 1 (`exact`)**: Runs the exact multi-branch FTS5 query.
+  - **Stage 2 (`expanded`)**: Triggered only when Stage 1 yields 0 hits; expands `>= 2`-char CJK and non-CJK terms using 116 curated bidirectional CJK↔EN engineering/DevOps/MCP/Antigravity clusters (`src/synonyms.mjs`, up to 4 synonyms/term and 24 FTS5 clauses total) and post-filters `>= 3`-char CJK groups to prevent bigram collisions (returns `match_mode: "expanded"` and `expanded_terms`).
+  - **Stage 3 (`relaxed`)**: Triggered only when both Stage 1 and Stage 2 yield 0 hits; relaxes single-branch multi-unit `AND` queries into up to 8 single-unit `OR` branches (reports `match_mode: "relaxed"` on hits, or `match_mode: "exact"` when all stages return 0 hits).
+- **Two-Layer ReDoS-Safe Regex Search (`mode: "regex"`)**: Layer 1 (`compileSafeRegex`) statically rejects non-string/empty/`> 200`-char/NUL patterns, backreferences, lookarounds, nested quantifiers and quantified alternations with outer repetition `max > 1`, adjacent variable-length quantifiers without an intervening mandatory fixed-length (`min === max >= 1`) atom, `> 8` variable-length quantifiers, `> 4` unbounded quantifiers, and oversized `{n,m}` repetitions (`> 50/100`), throwing coded `INVALID_REGEX`. Layer 2 offloads regex batch evaluation (`25` rows/batch) to an isolated `node:worker_threads` worker (`src/regex-worker.mjs`) started early alongside I/O and waited via `SharedArrayBuffer`/`Atomics.wait()` against `250 ms` (single-session) / `600 ms` (cross-session) warm budgets (`750 ms` / `1000 ms` on the first cold worker isolate in a process): `worker.terminate()` hard-preempts backtracking inside the worker (`partial: true`) so regex backtracking cannot freeze the stdio MCP event loop, while preceding/interleaved synchronous SQLite operations and progressive sync checkpoints apply cooperative deadline checks (`busy_timeout` clamped down to `0 ms`, reserving ~50 ms for checkpoint commit).
 - **Three Ranking Modes (`sort`)**:
-  - `hybrid` (default): Combines normalized BM25 relevance (60%), step recency (32%), and role boost (`+0.12` for `USER_INPUT` / `PLANNER_RESPONSE`, `+0.08` for `ERROR_MESSAGE`).
-  - `recent`: Orders matches by `step_index DESC`.
+  - `hybrid` (default): Combines normalized BM25 relevance (60%), step recency (32%), and role boost (`+0.12` for `USER_INPUT` / `PLANNER_RESPONSE`, `+0.08` for `ERROR_MESSAGE`), plus multi-branch and cross-session recency weights.
+  - `recent`: Orders matches by `step_index DESC` (and session recency in cross-session search).
   - `relevance`: Orders matches by BM25 relevance (`bm25 ASC, step_index DESC`).
 
-### 3. Noise Reduction & Hard 4096-Byte Response Cap
+### 3. XML Boilerplate Stripping, `is_noise` Filtering & Hard 4096-Byte Cap
 
-- **High-Signal Preservation**: Retains `USER_INPUT` (up to 16,000 chars), `PLANNER_RESPONSE` (content up to 16,000 chars + compact thinking summary + compact tool-call summary and referenced files), and `ERROR_MESSAGE`, while collapsing noisy `GENERIC` / `SYSTEM_MESSAGE` / `CHECKPOINT` dumps to head+tail summaries (up to 2,500 chars).
-- **Hard Context Budget Enforcement**: Every tool (`transcript_search`, `transcript_read_steps`, `transcript_timeline`) passes through `fitPayloadToByteLimit(..., 4096)` so serialized JSON in `content[0].text` never exceeds `4096` UTF-8 bytes (including error responses, without ever producing truncated invalid JSON).
+- **High-Signal Preservation & Denoised Indexing**: Schema v4 stores both exact `raw_text` (`USER_INPUT` retains raw text up to 16,000 chars without stripping XML tags, used by `transcript_read_steps` and `LENGTH(raw_text) AS chars`) and `fts_text` (cleaned up to 16,000 chars for `steps_fts`, FTS checks, non-system regex scans, and snippets). Linearly strips `<ADDITIONAL_METADATA>`, `<USER_SETTINGS>`, and `<CONTEXT_SUMMARY>` blocks outside `<USER_REQUEST>` and unwraps `<USER_REQUEST>` tags (preserving literal tags pasted inside prompts) before the 16,000-char `fts_text` cap, while marking `SYSTEM_MESSAGE`, `CHECKPOINT`, and anchored harness rehydration dumps with `is_noise = 1` (suppressed by default unless `include_system: true` or `role: "system"`).
+- **Progressive Disclosure (`chars` & `around_step`)**: Every search hit, timeline entry, and read step includes integer `chars` (`LENGTH(raw_text)`), and `transcript_read_steps` supports contextual `around_step`/`window` reading in addition to explicit step ranges.
+- **Hard Context Budget Enforcement**: All 4 tools (`transcript_list_sessions`, `transcript_search`, `transcript_read_steps`, `transcript_timeline`) share `fitPayloadToByteLimit(..., 4096)`, trimming texts, `files`, `workspaces`, and `expanded_terms` before slicing list items so `content[0].text` never exceeds `4096` UTF-8 bytes and always remains valid JSON.
 
 ---
 
 ## MCP Tools Reference
 
-Registered in `mcp_config.json` as a local stdio MCP server (`node ${PLUGIN_ROOT}/src/mcp-server.mjs`), providing 3 **read-only, non-destructive, idempotent** tools:
+Registered in `mcp_config.json` as a local stdio MCP server (`node ${PLUGIN_ROOT}/src/mcp-server.mjs`), providing 4 **read-only, non-destructive, idempotent** tools (all marked `eager: true`):
 
-### 1. `transcript_search`
+### 1. `transcript_list_sessions`
 
-Search a conversation transcript by English identifiers, error codes, file paths, or Chinese/mixed terms, returning match-centered snippets.
+List recent local Antigravity sessions sorted by modification time (`mtimeNs DESC`), with cleaned `first_prompt` previews, approximate step counts, and extracted `workspaces` hints. Streams up to `500` root entries via `opendirSync()` and reads metadata from at most `80` candidate transcripts within a `500 ms` cooperative deadline, reading only head 64 KiB + tail 16 KiB per file via `openTranscriptReadOnly`.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `conversation_id` | `string` | Yes | — | Conversation ID matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` |
-| `query` | `string` | Yes | — | Search query (English, code, paths, Chinese, or mixed) |
+| `limit` | `integer` | No | `10` | Maximum recent sessions to return (`1`–`30`) |
+| `query` | `string` | No | — | Case-insensitive substring filter (`conversation_id`, `first_prompt`, or `workspaces`) |
+| `workspace` | `string` | No | — | Case-insensitive substring filter matching `workspaces` |
+| `include_empty` | `boolean` | No | `false` | Include sessions with `approx_steps === 0` and empty `first_prompt` |
+
+### 2. `transcript_search`
+
+Search a single conversation transcript (valid `conversation_id`) or across recent sessions using sentinel `"*"` (enforcing global Stage 1 → Stage 2 → Stage 3 FTS staging, skipping uncached cold files `> 25 MiB` via `skipped_large`, and honoring `3000 ms` FTS / `600 ms` warm (`1000 ms` first-cold-worker) regex deadlines).
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `conversation_id` | `string` | Yes | — | Conversation ID matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, or `"*"` for cross-session search |
+| `query` | `string` | Yes | — | Search query (FTS5 keywords/CJK/explicit uppercase `OR`, or regex when `mode="regex"`) |
+| `mode` | `string` | No | `"fts"` | Search mode: `"fts"` \| `"regex"` |
+| `expand` | `boolean` | No | `true` | Enable CJK↔EN synonym expansion and relaxation on 0 hits (FTS mode) |
+| `include_system` | `boolean` | No | `false` | Include `is_noise = 1` system, checkpoint, and rehydration noise steps |
 | `role` | `string` | No | `"all"` | Role filter: `"all"` \| `"user"` \| `"assistant"` \| `"error"` \| `"tool"` \| `"system"` |
-| `after_step` | `integer` | No | — | Inclusive lower bound (`step_index >= after_step`) |
-| `before_step` | `integer` | No | — | Inclusive upper bound (`step_index <= before_step`) |
+| `after_step` | `integer` | No | — | Inclusive lower bound (`step_index >= after_step`; single conversation only) |
+| `before_step` | `integer` | No | — | Inclusive upper bound (`step_index <= before_step`; single conversation only) |
 | `sort` | `string` | No | `"hybrid"` | Ranking mode: `"hybrid"` \| `"recent"` \| `"relevance"` |
 | `limit` | `integer` | No | `8` | Maximum hits to return (`1`–`20`) |
+| `max_sessions` | `integer` | No | `6` | Maximum recent sessions to scan when `conversation_id` is `"*"` (`1`–`15`) |
+| `workspace` | `string` | No | — | Filter candidate sessions by workspace substring when `conversation_id` is `"*"` |
 
-### 2. `transcript_read_steps`
+### 3. `transcript_read_steps`
 
-Read an inclusive `step_index` range (`start_step`..`end_step`) with fair character budgeting and extracted file references. Returns at most `50` steps per call; if more steps remain in the range, sets `truncated: true` and returns `next_step` for pagination.
+Read raw step contents, `chars` sizes, and referenced file lists using either an explicit range (`start_step`..`end_step`) or a contextual window (`around_step` ± `window`). Range and window parameters are strictly mutually exclusive. Returns at most `50` steps per call (`truncated: true` + `next_step` when paginated).
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `conversation_id` | `string` | Yes | — | Conversation ID |
-| `start_step` | `integer` | Yes | — | Inclusive start step (`>= 0`) |
-| `end_step` | `integer` | Yes | — | Inclusive end step (`>= start_step`) |
+| `conversation_id` | `string` | Yes | — | Conversation ID (`"*"` is rejected) |
+| `start_step` | `integer` | No* | — | Inclusive start step (`>= 0`; requires `end_step`, mutually exclusive with `around_step`/`window`) |
+| `end_step` | `integer` | No* | — | Inclusive end step (`>= start_step`; requires `start_step`, mutually exclusive with `around_step`/`window`) |
+| `around_step` | `integer` | No* | — | Center step for contextual window reading (`>= 0`; mutually exclusive with `start_step`/`end_step`) |
+| `window` | `integer` | No | `2` | Steps before and after `around_step` (`0`–`10`; valid only with `around_step`) |
 | `max_chars` | `integer` | No | `3200` | Character budget (`200`–`3800`); long steps are truncated fairly |
 
-### 3. `transcript_timeline`
+> \* Provide EITHER `start_step` + `end_step`, OR `around_step` (with optional `window`).
 
-Inspect recent conversation checkpoints (user messages, referenced files, or all key events) in reverse chronological order to locate relevant `step_index` ranges quickly.
+### 4. `transcript_timeline`
+
+Inspect recent denoised conversation entries (user messages, referenced files, or all key events) with `chars` sizes in reverse chronological order to locate relevant `step_index` ranges quickly.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `conversation_id` | `string` | Yes | — | Conversation ID |
+| `conversation_id` | `string` | Yes | — | Conversation ID (`"*"` is rejected) |
 | `kind` | `string` | No | `"all"` | Entry filter: `"all"` \| `"user"` \| `"files"` |
 | `limit` | `integer` | No | `20` | Maximum entries to return (`1`–`50`) |
+| `include_system` | `boolean` | No | `false` | Include `is_noise = 1` system, checkpoint, and rehydration noise steps |
 
 ---
 
@@ -76,7 +104,7 @@ Inspect recent conversation checkpoints (user messages, referenced files, or all
 
 ### Prerequisites
 
-1. **Node.js ≥ 22.5.0** (uses built-in `node:sqlite` `DatabaseSync` with FTS5; **zero external npm dependencies**; unflagged on Node.js `>= 22.13.0`, whereas `22.5–22.12` requires `--experimental-sqlite`).
+1. **Node.js ≥ 22.13.0** (uses built-in unflagged `node:sqlite` `DatabaseSync` with FTS5; **zero external npm dependencies**).
 2. Local Antigravity conversation logs under `~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/`.
 
 ### Local Paths Read & Written (Cross-Platform)
@@ -97,7 +125,7 @@ Inspect recent conversation checkpoints (user messages, referenced files, or all
 
 ### Security Commitments
 
-- **Path Traversal & Symlink Containment**: Rejects `/`, `\`, `..`, `%`, `:`, whitespace, NUL bytes, leading/trailing `.`, Windows reserved device names (`CON`/`NUL`/`COM1`, etc.), and >128-char IDs; walks `<conversation_id>/.system_generated/logs` segment by segment with `lstatSync()`, opens with `O_NOFOLLOW` + `fstat` `dev`/`ino` verification inside `brain/`, and blocks `cache/` from overlapping `brain/`.
+- **Path Traversal & Symlink Containment**: Rejects `/`, `\`, `..`, `%`, `:`, whitespace, NUL bytes, leading/trailing `.`, Windows reserved device names (`CON`/`NUL`/`COM1`, etc.), and >128-char IDs; walks `<conversation_id>/.system_generated/logs` segment by segment with `lstatSync()` binding directory `dev`/`ino` identities and exact `realpathSync` containment inside `brain/`; opens with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat` `dev`/`ino` verification on POSIX (preventing symlinks and FIFO/named-pipe blocking; on Windows, where `O_NOFOLLOW`/`O_NONBLOCK` are absent, narrows reparse-point TOCTOU via pre-open `lstatSync`, exact `realpathSync`, and post-open `lstatSync`/`fstatSync` `dev`/`ino` re-verification), and blocks `cache/` from overlapping `brain/`.
 - **Zero Outbound Network & Zero Credential Access**: Local stdio JSON-RPC only; never opens listening sockets, makes external requests, or reads OAuth tokens, API keys, or OS keychains.
 - **Owner-Only Cache Permissions**: Enforces `0o700` on `cache/` and `0o600` on `.sqlite`, `.sqlite-wal`, and `.sqlite-shm` on POSIX systems.
 
@@ -113,7 +141,7 @@ cd agy-transcript-search
 node scripts/install.mjs
 ```
 
-The installer checks Node.js ≥ 22.5.0 and `node:sqlite` FTS5 availability, stages runtime files into a temporary sibling directory, verifies `plugin.json`, `mcp_config.json`, and required files, and atomically swaps into `~/.gemini/config/plugins/agy-transcript-search/` with backup rollback on failure (excluding `.git/`, `.github/`, `test/`, `scripts/`, `node_modules/`, symlinks, and any `.jsonl`/`.sqlite*`/`.db` artifacts). Supports `--target-dir <dir>` or `npm run install-plugin`.
+The installer checks Node.js ≥ 22.13.0 and `node:sqlite` FTS5 availability, stages runtime files into a temporary sibling directory, verifies `plugin.json`, `mcp_config.json` (all 4 `eager: true` tools), and all runtime modules, re-verifies target ownership around the swap, and atomically swaps into `~/.gemini/config/plugins/agy-transcript-search/` — verifying the installed target before deleting the backup and rolling back on failure (excluding `.git/`, `.github/`, `test/`, `scripts/`, `node_modules/`, symlinks, and any `.jsonl`/`.sqlite*`/`.db` artifacts). Supports `--target-dir <dir>` or `npm run install-plugin`.
 
 ### Verification Commands
 

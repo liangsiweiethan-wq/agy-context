@@ -41,8 +41,17 @@ function isPathInsideDir(parentDir, childPath) {
 }
 
 function isRealPathInsideRoot(rootRealDir, targetRealPath) {
-  const prefix = rootRealDir.endsWith(sep) ? rootRealDir : `${rootRealDir}${sep}`;
-  return targetRealPath.startsWith(prefix);
+  const normRoot = process.platform === 'win32' ? rootRealDir.toLowerCase() : rootRealDir;
+  const normTarget = process.platform === 'win32' ? targetRealPath.toLowerCase() : targetRealPath;
+  const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
+  return normTarget.startsWith(prefix);
+}
+
+function sameRealPath(a, b) {
+  if (process.platform === 'win32') {
+    return a.toLowerCase() === b.toLowerCase();
+  }
+  return a === b;
 }
 
 function lstatOrNull(targetPath, opts = undefined) {
@@ -313,7 +322,7 @@ export function resolveTranscriptSource(conversationId, opts = {}) {
   const safeId = validateConversationId(conversationId);
   const brainDir = resolveBrainDir(opts);
 
-  const brainStat = lstatOrNull(brainDir);
+  const brainStat = lstatOrNull(brainDir, { bigint: true });
   if (!brainStat) {
     return { found: false, reason: 'BRAIN_DIR_MISSING', conversationId: safeId };
   }
@@ -327,10 +336,13 @@ export function resolveTranscriptSource(conversationId, opts = {}) {
   const brainRealDir = realpathSync(brainDir);
   let currentDir = brainDir;
   const segments = [safeId, '.system_generated', 'logs'];
+  const segmentIdentities = [
+    { path: brainDir, dev: brainStat.dev, ino: brainStat.ino },
+  ];
 
   for (let i = 0; i < segments.length; i += 1) {
     currentDir = join(currentDir, segments[i]);
-    const segStat = lstatOrNull(currentDir);
+    const segStat = lstatOrNull(currentDir, { bigint: true });
     if (!segStat) {
       return {
         found: false,
@@ -344,11 +356,17 @@ export function resolveTranscriptSource(conversationId, opts = {}) {
     if (!segStat.isDirectory()) {
       throw makeCodedError(`Expected directory in transcript path segment: ${segments[i]}`, 'INVALID_TRANSCRIPT_DIR');
     }
+    segmentIdentities.push({
+      path: currentDir,
+      dev: segStat.dev,
+      ino: segStat.ino,
+    });
   }
 
   const logsRealDir = realpathSync(currentDir);
-  if (!isRealPathInsideRoot(brainRealDir, logsRealDir)) {
-    throw makeCodedError('Transcript logs directory escapes brain root', 'PATH_TRAVERSAL_REJECTED');
+  const expectedLogsRealDir = join(brainRealDir, safeId, '.system_generated', 'logs');
+  if (!isRealPathInsideRoot(brainRealDir, logsRealDir) || !sameRealPath(logsRealDir, expectedLogsRealDir)) {
+    throw makeCodedError('Transcript logs directory escapes expected conversation path', 'PATH_TRAVERSAL_REJECTED');
   }
 
   for (const filename of TRANSCRIPT_CANDIDATES) {
@@ -364,18 +382,21 @@ export function resolveTranscriptSource(conversationId, opts = {}) {
     }
 
     const fileRealPath = realpathSync(candidatePath);
-    if (!isRealPathInsideRoot(brainRealDir, fileRealPath)) {
-      throw makeCodedError('Transcript file escapes brain root', 'PATH_TRAVERSAL_REJECTED');
+    const expectedFileRealPath = join(expectedLogsRealDir, filename);
+    if (!isRealPathInsideRoot(brainRealDir, fileRealPath) || !sameRealPath(fileRealPath, expectedFileRealPath)) {
+      throw makeCodedError('Transcript file escapes expected conversation path', 'PATH_TRAVERSAL_REJECTED');
     }
 
     return {
       found: true,
+      conversationId: safeId,
       path: fileRealPath,
       filename,
       brainRealDir,
       logsRealDir,
       lstatDev: fileStat.dev,
       lstatIno: fileStat.ino,
+      segmentIdentities,
     };
   }
 
@@ -387,7 +408,7 @@ export function resolveTranscriptSource(conversationId, opts = {}) {
 }
 
 /**
- * Open a conversation transcript read-only with O_NOFOLLOW and verify fd dev/ino identity.
+ * Open a conversation transcript read-only with O_NOFOLLOW + O_NONBLOCK and verify fd dev/ino identity.
  */
 export function openTranscriptReadOnly(conversationId, opts = {}) {
   const source = resolveTranscriptSource(conversationId, opts);
@@ -399,7 +420,7 @@ export function openTranscriptReadOnly(conversationId, opts = {}) {
     };
   }
 
-  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0);
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0);
   let fd;
   try {
     fd = openSync(source.path, flags);
@@ -418,9 +439,56 @@ export function openTranscriptReadOnly(conversationId, opts = {}) {
     if (stat.dev !== source.lstatDev || stat.ino !== source.lstatIno) {
       throw makeCodedError('Transcript source changed during open', 'SOURCE_IDENTITY_MISMATCH');
     }
+
+    if (process.platform === 'win32') {
+      const postOpenStat = lstatSync(source.path, { bigint: true });
+      if (postOpenStat.isSymbolicLink()) {
+        throw makeCodedError(`Symlink transcript file rejected: ${source.filename}`, 'SYMLINK_NOT_ALLOWED');
+      }
+      if (!postOpenStat.isFile()) {
+        throw makeCodedError(`Transcript source is not a regular file: ${source.filename}`, 'INVALID_TRANSCRIPT_FILE');
+      }
+      if (postOpenStat.dev !== stat.dev || postOpenStat.ino !== stat.ino) {
+        throw makeCodedError('Transcript source changed during open', 'SOURCE_IDENTITY_MISMATCH');
+      }
+    }
+
+    const expectedTarget = join(
+      source.brainRealDir,
+      source.conversationId,
+      '.system_generated',
+      'logs',
+      source.filename,
+    );
+    const currentRealTarget = realpathSync(source.path);
+    if (!sameRealPath(currentRealTarget, expectedTarget)) {
+      throw makeCodedError('Transcript target changed during open', 'PATH_TRAVERSAL_REJECTED');
+    }
+
     const parentRealDir = realpathSync(dirname(source.path));
-    if (parentRealDir !== source.logsRealDir) {
+    if (!sameRealPath(parentRealDir, source.logsRealDir)) {
       throw makeCodedError('Transcript directory changed during open', 'PATH_TRAVERSAL_REJECTED');
+    }
+
+    for (const seg of source.segmentIdentities) {
+      let segStat;
+      try {
+        segStat = lstatSync(seg.path, { bigint: true });
+      } catch (err) {
+        if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+          throw makeCodedError('Transcript ancestor directory changed during open', 'SOURCE_IDENTITY_MISMATCH');
+        }
+        throw err;
+      }
+      if (segStat.isSymbolicLink()) {
+        throw makeCodedError('Symlink rejected in transcript ancestor path during open', 'SYMLINK_NOT_ALLOWED');
+      }
+      if (!segStat.isDirectory()) {
+        throw makeCodedError('Transcript ancestor path is not a directory', 'INVALID_TRANSCRIPT_DIR');
+      }
+      if (segStat.dev !== seg.dev || segStat.ino !== seg.ino) {
+        throw makeCodedError('Transcript ancestor directory changed during open', 'SOURCE_IDENTITY_MISMATCH');
+      }
     }
 
     return {

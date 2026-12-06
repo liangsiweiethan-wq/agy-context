@@ -1,16 +1,16 @@
 {
   "name": "agy-transcript-search",
   "displayName": "AGY Transcript Search",
-  "version": "1.0.1",
-  "description": "Zero-dependency local MCP plugin for strictly read-only, incremental SQLite FTS5 search across Antigravity conversation transcripts. Supports Chinese/English matching, step range reading, and timelines with compact <=4096-byte responses.",
+  "version": "1.1.0",
+  "description": "Zero-dependency local MCP plugin for strictly read-only, incremental SQLite FTS5 and ReDoS-safe regex search across single or recent Antigravity conversation transcripts. Supports session listing, bilingual CJK/EN synonym expansion, around_step window reading, and timelines with compact <=4096-byte responses.",
   "logo": "assets/logo.svg",
   "author": "liangsiweiethan-wq",
   "homepage": "https://github.com/liangsiweiethan-wq/agy-transcript-search",
   "repository": "https://github.com/liangsiweiethan-wq/agy-transcript-search",
   "license": "MIT",
   "suggestedPrompts": [
-    "Search the current conversation transcript for recent decisions and errors",
-    "Show the timeline of user prompts and modified files in this conversation",
-    "Read transcript steps around a matching step index to recover context"
+    "List recent workspace sessions and search across conversations (conversation_id: \"*\") for decisions, errors, or regex patterns",
+    "Search this conversation or show its denoised timeline of user prompts and modified files",
+    "Read transcript steps around a matching step index (around_step) to recover context"
   ]
 }

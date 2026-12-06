@@ -4,6 +4,30 @@ All notable changes to `agy-transcript-search` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-06
+
+### Added
+
+- **Recent Session Discovery (`src/sessions.mjs`, `transcript_list_sessions`)**:
+  - Added read-only `listRecentSessions()` and MCP tool `transcript_list_sessions` (`eager: true` in `mcp_config.json`) streaming root entries via `opendirSync()` (examining at most `500` directory entries and reading up to `80` recent sessions within a `500 ms` cooperative deadline via `openTranscriptReadOnly`, 64 KiB head + 16 KiB tail reads plus `> 64 KiB` single-line partial metadata extraction), returning cleaned `first_prompt` previews, `approx_steps`, `size_bytes`, `started_at`, `updated_at`, and deduplicated `workspaces` hints with `limit` (`1`–`30`), `query`, `workspace`, and `include_empty` filters.
+- **Cross-Session Search (`conversation_id: "*"`)**:
+  - Added `searchAcrossSessions()` in `src/store.mjs` and isolated sentinel `"*"` dispatch inside `validateAndRunSearch()` (`src/tools.mjs`) while keeping `validateConversationId('*')` strict in `src/paths.mjs`.
+  - Scans up to `max_sessions` (`1`–`15`, default `6`, optional `workspace` filter), enforces the `25 MiB` cold-file guard on the opened `fd` (`skipped_large` without creating 0-byte `.sqlite` files), uses cooperative `3000 ms` (FTS) / `600 ms` warm (`1000 ms` first-cold-worker) regex deadlines with progressive sync checkpointing (`partial: true`), preserves global Stage 1 → Stage 2 → Stage 3 FTS staging across sessions, and tags hits with `conversation_id`.
+- **Explicit `OR`, Bidirectional CJK↔EN Synonym Expansion & 0-Hit Relaxation (`src/synonyms.mjs`, `src/tokenizer.mjs`, `src/store.mjs`)**:
+  - Added balanced/escaped quote-aware `parseSearchQueryPlan()` splitting standalone uppercase `OR` outside balanced quotes into up to `8` deduplicated FTS5 branches (flagging `branches_truncated: true` when capped, with normalized `+15% * (matchedBranches - 1)` multi-branch boost) while preserving lowercase `or`, quoted `"a OR b"`, and literal `"NOT AND OR"`.
+  - Added 116 bidirectional CJK↔EN software/DevOps/MCP/Antigravity synonym clusters (`expandTermSynonyms`, `buildExpandedQueryPlan`, capped at 4 alts/term and 24 clauses) and `buildRelaxedQueryPlan()` for automatic 3-stage fallback (`exact` → `expanded` → `relaxed`, returning `match_mode: "exact"` if all stages find 0 hits).
+- **Two-Layer ReDoS-Safe Regex Mode (`mode: "regex"`, `src/tokenizer.mjs`, `src/regex-worker.mjs`, `src/store.mjs`)**:
+  - Added linear static `compileSafeRegex()` (`<= 200` chars, rejecting backreferences, lookarounds, nested quantifiers/quantified alternations with repetition `max > 1`, adjacent variable-length quantifiers without an intervening fixed-length atom, `> 8` variable-length / `> 4` unbounded quantifiers, and oversized `{n,m}` repetitions with `INVALID_REGEX`), paired with off-thread `node:worker_threads` hard regex preemption (`src/regex-worker.mjs` + `SharedArrayBuffer`/`Atomics.wait()` + `worker.terminate()`) and cooperative SQLite/progressive-sync deadline checks (`250 ms` warm / `750 ms` first cold worker single-session; `600 ms` warm / `1000 ms` cross-session, `partial: true`).
+- **Contextual Window Reading & Progressive `chars` Disclosure**:
+  - Added `around_step` + `window` (`0`–`10`, default `2`) to `transcript_read_steps` (strictly mutually exclusive with `start_step`/`end_step`), and added `chars` (`LENGTH(raw_text)`) on all hits, timeline entries, and read steps.
+
+### Changed
+
+- **Schema v4, `fts_text`, XML Boilerplate Stripping & `is_noise` Suppression (`src/extractor.mjs`, `src/store.mjs`)**:
+  - Bumped `SCHEMA_VERSION` to `'4'` with dedicated `steps.fts_text` and `steps.is_noise` columns (keeping `steps.raw_text` intact), added `cleanUserPromptText()` using linear `indexOf` scanning to strip outer `<ADDITIONAL_METADATA>`, `<USER_SETTINGS>`, `<CONTEXT_SUMMARY>` and unwrap `<USER_REQUEST>` (preserving literal tags inside user prompts) before 16,000-char truncation, and added anchored `is_noise` suppression (`include_system: false` default) across search and timeline.
+- **Hard 4096-Byte Trimming, Installer Hardening & Node >= 22.13.0 Alignment (`src/tools.mjs`, `src/mcp-server.mjs`, `scripts/install.mjs`, `package.json`, manifests & docs)**:
+  - Extended `fitPayloadToByteLimit()` to support `sessions[].first_prompt`, `workspaces`, and `expanded_terms` (`maxBytes >= 128`), standardized coded `INVALID_ARGUMENT` / `INVALID_REGEX` validation with safe-integer bounds, bumped version to `1.1.0` and `engines.node` to `>=22.13.0` for unflagged `node:sqlite`, hardened `scripts/install.mjs` swap ownership/post-swap verification before backup cleanup and strict 4-tool `eager: true` `mcp_config.json` validation, and updated `README.md`, `README_EN.md`, and `SECURITY.md`.
+
 ## [1.0.1] - 2026-12-06
 
 ### Fixed

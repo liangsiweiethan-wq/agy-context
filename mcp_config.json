@@ -17,6 +17,9 @@
         },
         "transcript_timeline": {
           "eager": true
+        },
+        "transcript_list_sessions": {
+          "eager": true
         }
       }
     }

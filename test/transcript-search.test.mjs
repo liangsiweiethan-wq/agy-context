@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   closeSync,
   existsSync,
   mkdirSync,
@@ -14,16 +15,21 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import * as nodeModule from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const { register, registerHooks } = nodeModule;
 
 import {
   CONVERSATION_ID_RE,
   PLUGIN_ID,
   assertCacheOutsideBrainDir,
   ensurePrivateCacheDir,
+  openTranscriptReadOnly,
   resolveBrainDir,
   resolveCacheDbPath,
   resolveCacheDir,
@@ -32,20 +38,33 @@ import {
   validateConversationId,
 } from '../src/paths.mjs';
 import {
+  buildExpandedQueryPlan,
+  buildRelaxedQueryPlan,
+  compileSafeRegex,
   extractCjkBigrams,
   extractHighlightTerms,
+  parseSearchQueryPlan,
   segmentCjkForFts,
   tokenizeSearchQuery,
 } from '../src/tokenizer.mjs';
 import {
+  MAX_EXPANDED_CLAUSES,
+  MAX_SYNONYMS_PER_TERM,
+  SYNONYM_CLUSTERS,
+  expandTermSynonyms,
+} from '../src/synonyms.mjs';
+import {
+  cleanUserPromptText,
   extractReferencedFiles,
   normalizeStepRecord,
   parseJsonlBuffer,
   parseJsonlFd,
 } from '../src/extractor.mjs';
+import { MAX_DISCOVERY_CANDIDATES, listRecentSessions } from '../src/sessions.mjs';
 import {
   getTranscriptTimeline,
   readTranscriptSteps,
+  searchAcrossSessions,
   searchTranscript,
   syncConversationIndex,
 } from '../src/store.mjs';
@@ -53,10 +72,12 @@ import {
   MAX_RESPONSE_BYTES,
   TOOL_DEFINITIONS,
   executeToolCall,
+  fitPayloadToByteLimit,
 } from '../src/tools.mjs';
 import {
   checkNodeEnvironment,
   installPlugin,
+  validateMcpConfig,
 } from '../scripts/install.mjs';
 import { uninstallPlugin } from '../scripts/uninstall.mjs';
 import { runPrivacyScan } from '../scripts/privacy-scan.mjs';
@@ -701,7 +722,7 @@ describe('6. Hybrid / Recent / Relevance Ranking & Filters', () => {
 });
 
 // ============================================================================
-// 7. Noise Reduction & Hard <= 4096 UTF-8 Bytes Limit Across All 3 Tools
+// 7. Noise Reduction & Hard <= 4096 UTF-8 Bytes Limit Across All 4 Tools
 // ============================================================================
 describe('7. Noise Reduction & Hard 4096-Byte Budget', () => {
   it('truncates huge GENERIC dumps while preserving USER_INPUT and PLANNER_RESPONSE', () => {
@@ -746,14 +767,14 @@ describe('7. Noise Reduction & Hard 4096-Byte Budget', () => {
     assert.ok(normalizedPlanner.raw_text.includes('[tool:read_file]'));
   });
 
-  it('enforces <= 4096 UTF-8 bytes on all 3 tools even with large multi-byte CJK payloads', (t) => {
+  it('enforces <= 4096 UTF-8 bytes on all 4 tools even with large multi-byte CJK payloads', (t) => {
     const { brainDir, envOpts } = makeSandbox(t);
     const convId = 'conv-test-008';
 
     assert.equal(MAX_RESPONSE_BYTES, 4096);
     assert.deepEqual(
       TOOL_DEFINITIONS.map(d => d.name),
-      ['transcript_search', 'transcript_read_steps', 'transcript_timeline'],
+      ['transcript_search', 'transcript_read_steps', 'transcript_timeline', 'transcript_list_sessions'],
     );
 
     const bigCjkText = '中文超长预算测试记录详情关键词预算控制'.repeat(300);
@@ -807,6 +828,18 @@ describe('7. Noise Reduction & Hard 4096-Byte Budget', () => {
     const timelinePayload = JSON.parse(timelineCall.content[0].text);
     assert.equal(timelinePayload.ok, true);
     assert.ok(timelinePayload.entries.length >= 1);
+
+    const listCall = executeToolCall(
+      'transcript_list_sessions',
+      { limit: 30 },
+      envOpts,
+    );
+    assert.notEqual(listCall.isError, true);
+    const listBytes = Buffer.byteLength(listCall.content[0].text, 'utf8');
+    assert.ok(listBytes <= MAX_RESPONSE_BYTES, `transcript_list_sessions exceeded 4096 bytes: ${listBytes}`);
+    const listPayload = JSON.parse(listCall.content[0].text);
+    assert.equal(listPayload.ok, true);
+    assert.equal(listPayload.sessions.length, 1);
   });
 
   it('bounds wide transcript_read_steps ranges with next_step and keeps large escaped error JSON valid <= 4096 bytes', (t) => {
@@ -1008,6 +1041,21 @@ describe('8. Path Traversal & Symlink Escape Blocking', () => {
         err => err && err.code === 'CACHE_BRAIN_OVERLAP',
       );
     }
+
+    // POSIX FIFO (named pipe) inside logs dir must reject promptly via O_NONBLOCK without blocking
+    if (process.platform !== 'win32') {
+      const fifoLogs = join(brainDir, 'conv-v11-fifo', '.system_generated', 'logs');
+      mkdirSync(fifoLogs, { recursive: true });
+      const fifoPath = join(fifoLogs, 'transcript_full.jsonl');
+      execFileSync('mkfifo', [fifoPath]);
+
+      const t0 = performance.now();
+      assert.throws(
+        () => openTranscriptReadOnly('conv-v11-fifo', envOpts),
+        err => err && err.code === 'INVALID_TRANSCRIPT_FILE',
+      );
+      assert.ok(performance.now() - t0 < 1000, 'FIFO rejection took too long');
+    }
   });
 });
 
@@ -1090,15 +1138,17 @@ describe('9. Path Resolution & POSIX File Permissions', () => {
 // 10. Install, Uninstall (--purge-data), and Privacy Scan
 // ============================================================================
 describe('10. Packaging Scripts (install, uninstall, privacy-scan)', () => {
-  it('checkNodeEnvironment succeeds on current Node >= 22.5 with FTS5 and rejects legacy versions', () => {
+  it('checkNodeEnvironment succeeds on current Node >= 22.13.0 with FTS5 and rejects legacy versions', () => {
     const ok = checkNodeEnvironment();
     assert.equal(ok.ok, true);
     assert.equal(ok.fts5Supported, true);
     assert.deepEqual(ok.errors, []);
 
-    const old = checkNodeEnvironment({ versions: { node: '22.4.0' } });
-    assert.equal(old.ok, false);
-    assert.ok(old.errors.some(e => e.includes('22.5.0')));
+    for (const legacyVer of ['22.12.0', '22.4.0']) {
+      const old = checkNodeEnvironment({ versions: { node: legacyVer } });
+      assert.equal(old.ok, false);
+      assert.ok(old.errors.some(e => e.includes('22.13.0')), `Expected 22.13.0 message for ${legacyVer}`);
+    }
   });
 
   it('installPlugin and uninstallPlugin (--purge-data) work cleanly in isolated sandbox', (t) => {
@@ -1211,5 +1261,1370 @@ describe('10. Packaging Scripts (install, uninstall, privacy-scan)', () => {
     assert.equal(report.status, 'PASS', JSON.stringify(report.findings, null, 2));
     assert.equal(report.findingCount, 0);
     assert.ok(report.scannedFiles >= 10);
+  });
+});
+
+// ============================================================================
+// 11. Explicit Uppercase OR Search & Multi-Branch Scoring / Caps
+// ============================================================================
+describe('11. Explicit Uppercase OR Search & Caps', () => {
+  it('parses OR outside balanced quotes, handles escapes/unclosed quotes/dups, and caps at 8 branches', () => {
+    const basic = parseSearchQueryPlan('5G OR Wi-Fi');
+    assert.equal(basic.isMultiBranch, true);
+    assert.equal(basic.branchesTruncated, false);
+    assert.equal(basic.branches.length, 2);
+
+    // Duplicate branch collapses to 1 branch (no score inflation)
+    const dup = parseSearchQueryPlan('foo OR foo');
+    assert.equal(dup.isMultiBranch, false);
+    assert.equal(dup.branches.length, 1);
+
+    const dupCase = parseSearchQueryPlan('Foo OR foo');
+    assert.equal(dupCase.isMultiBranch, false);
+    assert.equal(dupCase.branches.length, 1);
+
+    // Consecutive ORs cleanly collapse empty gap to 2 branches
+    const doubleOr = parseSearchQueryPlan('foo OR OR bar');
+    assert.equal(doubleOr.isMultiBranch, true);
+    assert.equal(doubleOr.branches.length, 2);
+    assert.equal(doubleOr.branches[0].rawBranch, 'foo');
+    assert.equal(doubleOr.branches[1].rawBranch, 'bar');
+
+    // Literals, lowercase 'or', quoted OR, trailing OR
+    assert.equal(parseSearchQueryPlan('NOT AND OR').isMultiBranch, false);
+    assert.equal(parseSearchQueryPlan('foo or bar').isMultiBranch, false);
+    assert.equal(parseSearchQueryPlan('"a OR b"').isMultiBranch, false);
+    assert.equal(parseSearchQueryPlan('foo OR').isMultiBranch, false);
+
+    // Escaped quotes do not act as quote spans; inner escaped quotes stay balanced
+    const escapedStandalone = parseSearchQueryPlan('foo \\" OR bar');
+    assert.equal(escapedStandalone.isMultiBranch, true);
+    assert.equal(escapedStandalone.branches.length, 2);
+
+    const escapedPair = parseSearchQueryPlan('\\"a OR b\\"');
+    assert.equal(escapedPair.isMultiBranch, true);
+    assert.equal(escapedPair.branches.length, 2);
+
+    const escapedInner = parseSearchQueryPlan('"a \\"OR\\" b" OR c');
+    assert.equal(escapedInner.isMultiBranch, true);
+    assert.equal(escapedInner.branches.length, 2);
+    assert.equal(escapedInner.branches[0].rawBranch, '"a \\"OR\\" b"');
+    assert.equal(escapedInner.branches[1].rawBranch, 'c');
+
+    // Unclosed quote is treated as literal so OR still splits
+    const unclosed = parseSearchQueryPlan('foo "unclosed OR bar');
+    assert.equal(unclosed.isMultiBranch, true);
+    assert.equal(unclosed.branches.length, 2);
+
+    const balancedPlusUnclosed = parseSearchQueryPlan('"a OR b" "unclosed OR c');
+    assert.equal(balancedPlusUnclosed.isMultiBranch, true);
+    assert.equal(balancedPlusUnclosed.branches.length, 2);
+    assert.equal(balancedPlusUnclosed.branches[0].rawBranch, '"a OR b" "unclosed');
+    assert.equal(balancedPlusUnclosed.branches[1].rawBranch, 'c');
+
+    // >8 branches truncates cleanly at 8 and does not turn tail into literal OR
+    const tenBranches = parseSearchQueryPlan('b1 OR b2 OR b3 OR b4 OR b5 OR b6 OR b7 OR b8 OR b9 OR b10');
+    assert.equal(tenBranches.isMultiBranch, true);
+    assert.equal(tenBranches.branchesTruncated, true);
+    assert.equal(tenBranches.branches.length, 8);
+    assert.equal(tenBranches.branches.some(b => b.rawBranch.includes('b9') || b.rawBranch.includes('b10') || b.terms.includes('OR')), false);
+  });
+
+  it('executes OR branches with +15% multi-branch boost, CJK INSTR isolation, and literal edge cases', (t) => {
+    const { brainDir, envOpts } = makeSandbox(t);
+    const convId = 'conv-v11-or';
+
+    writeConversationLog(brainDir, convId, 'transcript_full.jsonl', [
+      { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:00:00Z', content: 'Configured 5G uplink ok.' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:01:00Z', content: 'Configured Wi-Fi ok.' },
+      { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:02:00Z', content: 'Got 5G Wi-Fi.' },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:03:00Z', content: 'Later 5G uplink ok.' },
+      { step_index: 4, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:04:00Z', content: 'Checking foo_dup token once.' },
+      { step_index: 5, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:05:00Z', content: 'Another branch_bar entry.' },
+      { step_index: 6, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:06:00Z', content: 'Branch br8 hit and br9 skipped.' },
+      { step_index: 7, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:07:00Z', content: 'Only br9 tail token and literal OR word.' },
+      { step_index: 8, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:08:00Z', content: '甲乙，乙丙 与 丁戊，戊己 跨标点不相连。' },
+      { step_index: 9, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:09:00Z', content: '独立命中 甲乙丙 分支。' },
+      { step_index: 10, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:10:00Z', content: '独立命中 丁戊己 分支。' },
+      { step_index: 11, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:11:00Z', content: 'Keywords NOT AND OR plus literal a OR b and foo or bar lowercase.' },
+      { step_index: 12, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:12:00Z', content: 'Only alpha_q here without operator.' },
+      { step_index: 13, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:13:00Z', content: 'Single char 锁 lock and 钥 key.' },
+      { step_index: 14, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:14:00Z', content: 'Only 锁 here.' },
+      { step_index: 15, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:15:00Z', content: 'Only 钥 here.' },
+    ]);
+
+    // "5G OR Wi-Fi" matches either branch and ranks multi-branch hit highest (+15% * (2 - 1))
+    const relOr = searchTranscript(convId, '5G OR Wi-Fi', { sort: 'relevance' }, envOpts);
+    assert.equal(relOr.hits[0].step_index, 2);
+    assert.equal(relOr.hits[0].score, 1.15);
+    assert.equal(relOr.hits.filter(h => h.step_index === 0 || h.step_index === 1 || h.step_index === 3).every(h => h.score === 1), true);
+
+    const hybridOr = searchTranscript(convId, '5G OR Wi-Fi', { sort: 'hybrid' }, envOpts);
+    assert.equal(hybridOr.hits[0].step_index, 2);
+    assert.ok(hybridOr.hits[0].score > hybridOr.hits[1].score);
+
+    // Duplicate 'foo_dup OR foo_dup' does NOT inflate score vs 'foo_dup'
+    const singleScore = searchTranscript(convId, 'foo_dup', { sort: 'relevance' }, envOpts).hits[0].score;
+    const dupScore = searchTranscript(convId, 'foo_dup OR foo_dup', { sort: 'relevance' }, envOpts).hits[0].score;
+    assert.equal(dupScore, singleScore);
+
+    // 'foo_dup OR OR branch_bar' yields 2 branches and hits both
+    const doubleOrRes = searchTranscript(convId, 'foo_dup OR OR branch_bar', {}, envOpts);
+    assert.deepEqual(doubleOrRes.hits.map(h => h.step_index).sort((a, b) => a - b), [4, 5]);
+
+    // >8 branches truncates at 8, sets branches_truncated: true, does not turn tail into literal OR
+    const truncRes = searchTranscript(
+      convId,
+      'br1 OR br2 OR br3 OR br4 OR br5 OR br6 OR br7 OR br8 OR br9 OR br10',
+      {},
+      envOpts,
+    );
+    assert.equal(truncRes.branches_truncated, true);
+    assert.deepEqual(truncRes.hits.map(h => h.step_index), [6]);
+
+    const truncMiss = searchTranscript(
+      convId,
+      'm1 OR m2 OR m3 OR m4 OR m5 OR m6 OR m7 OR m8 OR br9 OR br10',
+      {},
+      envOpts,
+    );
+    assert.equal(truncMiss.branches_truncated, true);
+    assert.equal(truncMiss.totalMatches, 0);
+
+    // Cross-branch CJK INSTR() isolation
+    const cjkOr = searchTranscript(convId, '甲乙丙 OR 丁戊己', {}, envOpts);
+    assert.deepEqual(cjkOr.hits.map(h => h.step_index).sort((a, b) => a - b), [9, 10]);
+
+    const singleCjkOr = searchTranscript(convId, '锁 OR 钥', { sort: 'relevance' }, envOpts);
+    assert.equal(singleCjkOr.hits[0].step_index, 13);
+    assert.equal(singleCjkOr.hits[0].score, 1.15);
+    assert.deepEqual(singleCjkOr.hits.map(h => h.step_index).sort((a, b) => a - b), [13, 14, 15]);
+
+    // Literals, lowercase 'or', quoted '"a OR b"', trailing OR
+    assert.deepEqual(searchTranscript(convId, 'NOT AND OR', { expand: false }, envOpts).hits.map(h => h.step_index), [11]);
+    assert.deepEqual(searchTranscript(convId, 'foo or bar', { expand: false }, envOpts).hits.map(h => h.step_index), [11]);
+    assert.deepEqual(searchTranscript(convId, '"a OR b"', { expand: false }, envOpts).hits.map(h => h.step_index), [11]);
+    assert.deepEqual(searchTranscript(convId, 'alpha_q OR', { expand: false }, envOpts).hits.map(h => h.step_index), []);
+    assert.deepEqual(searchTranscript(convId, 'foo_dup \\" OR branch_bar', {}, envOpts).hits.map(h => h.step_index).sort((a, b) => a - b), [4, 5]);
+    assert.deepEqual(searchTranscript(convId, 'foo_dup "token OR branch_bar', {}, envOpts).hits.map(h => h.step_index).sort((a, b) => a - b), [4, 5]);
+    assert.deepEqual(searchTranscript(convId, 'foo_dup " OR branch_bar', {}, envOpts).hits.map(h => h.step_index).sort((a, b) => a - b), [4, 5]);
+  });
+});
+
+// ============================================================================
+// 12. Two-Layer ReDoS Protection & mode="regex"
+// ============================================================================
+describe('12. Two-Layer ReDoS Protection & mode="regex"', () => {
+  it('rejects all unsafe ReDoS patterns statically with INVALID_REGEX and accepts safe developer patterns', (t) => {
+    const { brainDir, envOpts } = makeSandbox(t);
+    const convId = 'conv-v11-regex-static';
+    writeConversationLog(brainDir, convId, 'transcript_full.jsonl', [
+      {
+        step_index: 0,
+        source: 'ERROR',
+        type: 'ERROR_MESSAGE',
+        created_at: '2026-12-01T10:00:00Z',
+        error: 'connect ECONNREFUSED and ECONNRESET at https://example.com/api for foo_bar and fooabcbar',
+      },
+      {
+        step_index: 1,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T10:01:00Z',
+        content: 'Should not match word boundary test my_foo_bar_extra.',
+      },
+    ]);
+
+    const unsafePatterns = [
+      '(.+)+',
+      '(a|aa)+',
+      '([a-z]+){2,}',
+      '[a-z0-9]+[a-z0-9]+[a-z0-9]+@',
+      '\\w*\\w*\\w*\\w*\\w*\\w*!',
+      `${'a?'.repeat(28)}${'a'.repeat(28)}`,
+      '.*x?.*x?.*!',
+      '[^!]*'.repeat(5),
+      '(?:\\w+)(?:\\w+)',
+      '\\1',
+      '(?=a)',
+      'a{1,200}',
+      '.*.*',
+      'a'.repeat(201),
+      'abc\0def',
+    ];
+
+    for (const pattern of unsafePatterns) {
+      assert.throws(
+        () => compileSafeRegex(pattern),
+        err => err && err.code === 'INVALID_REGEX',
+        `Expected compileSafeRegex to reject ${JSON.stringify(pattern)}`,
+      );
+      const toolRes = executeToolCall(
+        'transcript_search',
+        { conversation_id: convId, query: pattern, mode: 'regex' },
+        envOpts,
+      );
+      assert.equal(toolRes.isError, true, `Expected tool error for ${JSON.stringify(pattern)}`);
+      assert.equal(JSON.parse(toolRes.content[0].text).code, 'INVALID_REGEX');
+    }
+
+    // Non-string, empty, whitespace-only, and oversized regex queries in tools.mjs all report INVALID_REGEX
+    for (const badQuery of [123, null, '', '   ', `${'b'.repeat(201)}`]) {
+      const toolRes = executeToolCall(
+        'transcript_search',
+        { conversation_id: convId, query: badQuery, mode: 'regex' },
+        envOpts,
+      );
+      assert.equal(toolRes.isError, true, `Expected INVALID_REGEX for ${JSON.stringify(badQuery)}`);
+      assert.equal(JSON.parse(toolRes.content[0].text).code, 'INVALID_REGEX');
+    }
+
+    const safePatterns = [
+      'ECONNREFUSED|ECONNRESET',
+      '\\bfoo_bar\\b',
+      'https?://',
+      'foo[a-z]+bar',
+    ];
+    for (const pattern of safePatterns) {
+      assert.ok(compileSafeRegex(pattern) instanceof RegExp);
+      const res = searchTranscript(convId, pattern, { mode: 'regex' }, envOpts);
+      assert.equal(res.ok, true);
+      assert.equal(res.match_mode, 'regex');
+      assert.deepEqual(res.hits.map(h => h.step_index), [0]);
+    }
+  });
+
+  it('centers regex snippet on match[0], preserves chars, and preempts ReDoS via worker_threads cleanly', (t) => {
+    const { brainDir, envOpts } = makeSandbox(t);
+    const convSnippet = 'conv-v11-regex-snip';
+    const longLine = `${'lead_pad '.repeat(60)}ERR_REGEX_TARGET_777${' tail_pad'.repeat(60)}`;
+
+    writeConversationLog(brainDir, convSnippet, 'transcript_full.jsonl', [
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T10:00:00Z',
+        content: longLine,
+      },
+    ]);
+
+    const snipRes = searchTranscript(convSnippet, 'err_regex_target_\\d+', { mode: 'regex' }, envOpts);
+    assert.equal(snipRes.ok, true);
+    assert.equal(snipRes.partial, false);
+    assert.equal(snipRes.hits.length, 1);
+    assert.ok(snipRes.hits[0].snippet.includes('ERR_REGEX_TARGET_777'));
+    assert.ok(snipRes.hits[0].snippet.length <= 280);
+    assert.equal(snipRes.hits[0].chars, longLine.length);
+
+    // Preemption test: a.*a.*z on 16,000 'a's with deadlineMs: 80 terminates cleanly & worker recovers
+    const convRedos = 'conv-v11-regex-preempt';
+    writeConversationLog(brainDir, convRedos, 'transcript_full.jsonl', [
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T10:00:00Z',
+        content: 'a'.repeat(16000),
+      },
+    ]);
+    syncConversationIndex(convRedos, envOpts);
+
+    const t0 = performance.now();
+    const preemptRes = searchTranscript(convRedos, 'a.*a.*z', { mode: 'regex', deadlineMs: 80 }, envOpts);
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(preemptRes.ok, true);
+    assert.equal(preemptRes.partial, true);
+    assert.equal(preemptRes.hits.length, 0);
+    assert.ok(elapsedMs < 1500, `Worker preemption took too long: ${elapsedMs}ms`);
+
+    // Subsequent regex search recovers cleanly with a fresh worker
+    const recoverRes = searchTranscript(convSnippet, 'ERR_REGEX_TARGET_777', { mode: 'regex' }, envOpts);
+    assert.equal(recoverRes.ok, true);
+    assert.equal(recoverRes.partial, false);
+    assert.equal(recoverRes.hits.length, 1);
+
+    // Progressive checkpoint convergence: timed-out sync commits byte_offset > 0 and regex converges to hits > 0
+    const convProg = 'conv-v11-prog-ckpt';
+    const filler = 'checkpoint_progress_pad '.repeat(45); // ~1080 chars/step
+    const progRecords = Array.from({ length: 1200 }, (_, i) => ({
+      step_index: i,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-01T10:00:00Z',
+      content: i === 1199
+        ? `Step ${i} PROGRESSIVE_CHECKPOINT_TARGET_HIT ${filler}`
+        : `Step ${i} ${filler}`,
+    }));
+    writeConversationLog(brainDir, convProg, 'transcript_full.jsonl', progRecords);
+
+    let prevByteOffset = 0;
+    let sawPartialSync = false;
+    let syncDone = false;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const stepSync = syncConversationIndex(convProg, { ...envOpts, deadlineAt: Date.now() + 6 });
+      if (stepSync.timedOut) {
+        sawPartialSync = true;
+        assert.equal(stepSync.partial, true);
+        if (stepSync.byteOffset !== undefined) {
+          assert.ok(stepSync.byteOffset >= prevByteOffset);
+          prevByteOffset = stepSync.byteOffset;
+        }
+      } else {
+        assert.equal(stepSync.ok, true);
+        assert.equal(stepSync.totalSteps, 1200);
+        syncDone = true;
+        break;
+      }
+    }
+    if (!syncDone) {
+      const finalSync = syncConversationIndex(convProg, envOpts);
+      assert.equal(finalSync.ok, true);
+      assert.equal(finalSync.totalSteps, 1200);
+    }
+    if (sawPartialSync) {
+      assert.ok(prevByteOffset > 0, 'Timed-out sync should commit partial byte_offset progress');
+    }
+
+    const convProgSearch = 'conv-v11-prog-regex';
+    const progSearchRecords = Array.from({ length: 650 }, (_, i) => ({
+      step_index: i,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-01T10:00:00Z',
+      content: i === 649
+        ? `Step ${i} PROGRESSIVE_REGEX_CONVERGE_HIT ${filler}`
+        : `Step ${i} ${filler}`,
+    }));
+    writeConversationLog(brainDir, convProgSearch, 'transcript_full.jsonl', progSearchRecords);
+
+    let convergedRes = null;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const attemptRes = searchTranscript(
+        convProgSearch,
+        'PROGRESSIVE_REGEX_CONVERGE_HIT',
+        { mode: 'regex', deadlineMs: 25 },
+        envOpts,
+      );
+      assert.equal(attemptRes.ok, true);
+      if (!attemptRes.partial) {
+        convergedRes = attemptRes;
+        break;
+      }
+    }
+    assert.ok(convergedRes, 'Expected progressive regex search to converge cleanly');
+    assert.equal(convergedRes.partial, false);
+    assert.equal(convergedRes.hits.length, 1);
+    assert.equal(convergedRes.hits[0].step_index, 649);
+  });
+});
+
+// ============================================================================
+// 13. 3-Stage FTS, Bilingual Synonyms, longCjkGroups & Legacy v3 Migration
+// ============================================================================
+describe('13. 3-Stage FTS, Synonyms & Legacy v3 Migration', () => {
+  it('supports Stage 2 CJK<->EN synonyms, longCjkGroups boundaries, expand:false, Stage 3 relaxation, and exact on 0 hits', (t) => {
+    const { brainDir, envOpts } = makeSandbox(t);
+    const convId = 'conv-v11-fts3';
+
+    assert.equal(MAX_SYNONYMS_PER_TERM, 4);
+    assert.equal(MAX_EXPANDED_CLAUSES, 24);
+    assert.equal(expandTermSynonyms('锁').length, 0);
+    for (const cluster of SYNONYM_CLUSTERS) {
+      for (const term of cluster) {
+        if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u30FC\uFF70]/u.test(term)) {
+          assert.ok(Array.from(term).length >= 2, `1-char CJK synonym forbidden: ${term}`);
+        }
+      }
+    }
+
+    writeConversationLog(brainDir, convId, 'transcript_full.jsonl', [
+      { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:00:00Z', content: 'Triggered automatic compaction after token limit.' },
+      { step_index: 1, source: 'ERROR', type: 'ERROR_MESSAGE', created_at: '2026-12-01T10:01:00Z', error: 'Unhandled exception while opening cache.' },
+      { step_index: 2, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:02:00Z', content: '上下，下文 subcontext ctx99 myctx 假命中防护测试。' },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:03:00Z', content: 'Preserved context budget cleanly.' },
+      { step_index: 4, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:04:00Z', content: '跨会，会话 mycross-session cross-session2 假命中防护。' },
+      { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:05:00Z', content: 'Implemented cross session lookup support.' },
+      { step_index: 6, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:06:00Z', content: 'Only relax_alpha_unique appears here.' },
+      { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:07:00Z', content: 'Only relax_beta_unique appears here.' },
+    ]);
+
+    // Stage 2: CJK -> EN synonyms
+    const compressSyn = searchTranscript(convId, '压缩', {}, envOpts);
+    assert.equal(compressSyn.match_mode, 'expanded');
+    assert.ok(compressSyn.expanded_terms.includes('compaction'));
+    assert.deepEqual(compressSyn.hits.map(h => h.step_index), [0]);
+
+    const errSyn = searchTranscript(convId, '报错', {}, envOpts);
+    assert.equal(errSyn.match_mode, 'expanded');
+    assert.ok(errSyn.expanded_terms.includes('exception'));
+    assert.deepEqual(errSyn.hits.map(h => h.step_index), [1]);
+
+    // longCjkGroups boundary safety: "上下文" expands to "context"/"ctx", does NOT false-match subcontext/ctx99/myctx
+    const ctxBoundary = searchTranscript(convId, '上下文', {}, envOpts);
+    assert.equal(ctxBoundary.match_mode, 'expanded');
+    assert.deepEqual(ctxBoundary.hits.map(h => h.step_index), [3]);
+    assert.equal(ctxBoundary.hits.some(h => h.step_index === 2), false);
+
+    // Exact "ctx" with expand:false does NOT match "context" or "ctx99"
+    const ctxExact = searchTranscript(convId, 'ctx', { expand: false }, envOpts);
+    assert.equal(ctxExact.totalMatches, 0);
+
+    // longCjkGroups boundary safety: "跨会话" expands to "cross-session" which DOES match "cross session" (and rejects mycross-session)
+    const crossBoundary = searchTranscript(convId, '跨会话', {}, envOpts);
+    assert.equal(crossBoundary.match_mode, 'expanded');
+    assert.deepEqual(crossBoundary.hits.map(h => h.step_index), [5]);
+    assert.equal(crossBoundary.hits.some(h => h.step_index === 4), false);
+
+    const directHyphen = searchTranscript(convId, 'cross-session', {}, envOpts);
+    assert.equal(directHyphen.match_mode, 'exact');
+    assert.deepEqual(directHyphen.hits.map(h => h.step_index), [5]);
+
+    // expand: false disables Stage 2 and Stage 3
+    const noExpandSyn = searchTranscript(convId, '压缩', { expand: false }, envOpts);
+    assert.equal(noExpandSyn.totalMatches, 0);
+    assert.equal(noExpandSyn.match_mode, 'exact');
+    assert.equal(noExpandSyn.expanded_terms, undefined);
+
+    const noExpandRelax = searchTranscript(convId, 'relax_alpha_unique relax_beta_unique', { expand: false }, envOpts);
+    assert.equal(noExpandRelax.totalMatches, 0);
+    assert.equal(noExpandRelax.match_mode, 'exact');
+
+    // Stage 3 multi-term AND -> OR relaxation
+    const relaxedRes = searchTranscript(convId, 'relax_alpha_unique relax_beta_unique', {}, envOpts);
+    assert.equal(relaxedRes.match_mode, 'relaxed');
+    assert.deepEqual(relaxedRes.hits.map(h => h.step_index).sort((a, b) => a - b), [6, 7]);
+
+    // 0 final hits ALWAYS reports match_mode: 'exact' (never 'relaxed' or 'expanded')
+    const zeroAfterAllStages = searchTranscript(convId, '压缩 nonexistent_tail_999', {}, envOpts);
+    assert.equal(zeroAfterAllStages.totalMatches, 0);
+    assert.equal(zeroAfterAllStages.hits.length, 0);
+    assert.equal(zeroAfterAllStages.match_mode, 'exact');
+
+    const zeroRelaxCandidate = searchTranscript(convId, 'missing_term_one missing_term_two', {}, envOpts);
+    assert.equal(zeroRelaxCandidate.totalMatches, 0);
+    assert.equal(zeroRelaxCandidate.match_mode, 'exact');
+  });
+
+  it('auto-rebuilds legacy v3 and incomplete v3 SQLite caches to Schema v4 without no-such-column errors', (t) => {
+    const { brainDir, envOpts } = makeSandbox(t);
+
+    // Case A: full legacy v3 cache (steps lacks is_noise and fts_text)
+    const convV3 = 'conv-v11-legacy-v3';
+    writeConversationLog(brainDir, convV3, 'transcript_full.jsonl', [
+      { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:00:00Z', content: 'Legacy v3 upgrade marker V3_REBUILD_TOKEN.' },
+    ]);
+    ensurePrivateCacheDir(envOpts);
+    const dbPathV3 = resolveCacheDbPath(convV3, envOpts);
+    const seedV3 = new DatabaseSync(dbPathV3);
+    seedV3.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE steps (
+        step_index INTEGER PRIMARY KEY,
+        source TEXT NOT NULL,
+        type TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        raw_text TEXT NOT NULL,
+        preview_text TEXT NOT NULL,
+        files_json TEXT NOT NULL
+      );
+      CREATE VIRTUAL TABLE steps_fts USING fts5(raw_text, cjk_bigrams, tokenize='unicode61');
+      INSERT INTO meta(key, value) VALUES ('schema_version', '3'), ('byte_offset', '50');
+    `);
+    seedV3.close();
+
+    const syncV3 = syncConversationIndex(convV3, envOpts);
+    assert.equal(syncV3.ok, true);
+    assert.equal(syncV3.rebuilt, true);
+    assert.equal(searchTranscript(convV3, 'V3_REBUILD_TOKEN', {}, envOpts).hits.length, 1);
+
+    const checkV3 = new DatabaseSync(dbPathV3, { readOnly: true });
+    const colsV3 = new Set(checkV3.prepare('PRAGMA table_info(steps)').all().map(c => c.name));
+    const verV3 = checkV3.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
+    checkV3.close();
+    assert.equal(colsV3.has('is_noise'), true);
+    assert.equal(colsV3.has('fts_text'), true);
+    assert.equal(verV3.value, '4');
+
+    // Case B: incomplete legacy v3 cache (old steps missing is_noise/fts_text, AND missing meta & steps_fts)
+    const convIncomplete = 'conv-v11-incomplete-v3';
+    writeConversationLog(brainDir, convIncomplete, 'transcript_full.jsonl', [
+      { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:00:00Z', content: 'Incomplete v3 recovery INCOMPLETE_V3_OK.' },
+    ]);
+    const dbPathInc = resolveCacheDbPath(convIncomplete, envOpts);
+    const seedInc = new DatabaseSync(dbPathInc);
+    seedInc.exec(`
+      CREATE TABLE steps (
+        step_index INTEGER PRIMARY KEY,
+        source TEXT NOT NULL,
+        type TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        raw_text TEXT NOT NULL,
+        preview_text TEXT NOT NULL,
+        files_json TEXT NOT NULL
+      );
+    `);
+    seedInc.close();
+
+    const resInc = searchTranscript(convIncomplete, 'INCOMPLETE_V3_OK', {}, envOpts);
+    assert.equal(resInc.ok, true);
+    assert.deepEqual(resInc.hits.map(h => h.step_index), [0]);
+  });
+});
+
+// ============================================================================
+// 14. XML Boilerplate Stripping & is_noise Filtering
+// ============================================================================
+describe('14. XML Boilerplate Stripping & is_noise Filtering', () => {
+  it('strips >16k <CONTEXT_SUMMARY> before fts_text cap, preserves inner literal XML and full raw_text', (t) => {
+    const { brainDir, envOpts } = makeSandbox(t);
+    const convId = 'conv-v11-xml';
+
+    const hugeSummary = 'summary_boilerplate_padding '.repeat(700); // > 19,000 chars
+    assert.ok(hugeSummary.length > 16000);
+
+    const longPrompt =
+      `<ADDITIONAL_METADATA>\nActive Workspaces: /workspace/demo\n</ADDITIONAL_METADATA>\n` +
+      `<USER_SETTINGS>\nouter_user_setting=secret_outer_cfg\n</USER_SETTINGS>\n` +
+      `<CONTEXT_SUMMARY>\n${hugeSummary}\n</CONTEXT_SUMMARY>\n` +
+      `<USER_REQUEST>\nFix TARGET_AFTER_HUGE_SUMMARY and preserve literal <USER_SETTINGS>inner_literal_cfg</USER_SETTINGS> block.\n</USER_REQUEST>`;
+
+    const shortPrompt =
+      `<CONTEXT_SUMMARY>\nbrief_outer_summary\n</CONTEXT_SUMMARY>\n` +
+      `<USER_REQUEST>\nInspect SHORT_XML_TARGET now.\n</USER_REQUEST>`;
+
+    const norm = normalizeStepRecord({
+      step_index: 0,
+      source: 'USER',
+      type: 'USER_INPUT',
+      created_at: '2026-12-01T10:00:00Z',
+      content: longPrompt,
+    });
+    assert.ok(norm.raw_text.includes('<CONTEXT_SUMMARY>'));
+    assert.equal(norm.fts_text.includes('summary_boilerplate_padding'), false);
+    assert.equal(norm.fts_text.includes('secret_outer_cfg'), false);
+    assert.ok(norm.fts_text.includes('TARGET_AFTER_HUGE_SUMMARY'));
+    assert.ok(norm.fts_text.includes('<USER_SETTINGS>inner_literal_cfg</USER_SETTINGS>'));
+    assert.ok(norm.preview_text.includes('TARGET_AFTER_HUGE_SUMMARY'));
+
+    // Unclosed leading <USER_REQUEST> preserves trailing prompt text
+    assert.equal(
+      cleanUserPromptText('<USER_REQUEST>\nTruncated prompt body without closing tag'),
+      'Truncated prompt body without closing tag',
+    );
+
+    // Literal <USER_REQUEST>inner</USER_REQUEST> pasted inside outer <USER_REQUEST> stays intact in fts_text
+    const nestedReqPrompt =
+      `<CONTEXT_SUMMARY>\ndrop_outer_summary\n</CONTEXT_SUMMARY>\n` +
+      `<USER_REQUEST>\nSample:\n<USER_REQUEST>inner_request_body</USER_REQUEST>\nKeep AFTER_INNER_REQ_TOKEN.\n</USER_REQUEST>`;
+    const cleanedNested = cleanUserPromptText(nestedReqPrompt);
+    assert.equal(cleanedNested.includes('drop_outer_summary'), false);
+    assert.ok(cleanedNested.includes('<USER_REQUEST>inner_request_body</USER_REQUEST>'));
+    assert.ok(cleanedNested.includes('AFTER_INNER_REQ_TOKEN'));
+    const normNested = normalizeStepRecord({
+      step_index: 2,
+      source: 'USER',
+      type: 'USER_INPUT',
+      created_at: '2026-12-01T10:02:00Z',
+      content: nestedReqPrompt,
+    });
+    assert.ok(normNested.fts_text.includes('<USER_REQUEST>inner_request_body</USER_REQUEST>'));
+    assert.ok(normNested.fts_text.includes('AFTER_INNER_REQ_TOKEN'));
+
+    // parseJsonlFd returns timedOut: true when deadlineAt expires mid-processing or on the final line
+    const fdMidPath = join(brainDir, 'timeout-mid.jsonl');
+    writeFileSync(
+      fdMidPath,
+      `${JSON.stringify({ step_index: 0, source: 'USER', type: 'USER_INPUT', content: 'line zero' })}\n` +
+        `${JSON.stringify({ step_index: 1, source: 'USER', type: 'USER_INPUT', content: 'line one' })}\n`,
+      'utf8',
+    );
+    const fdMid = openSync(fdMidPath, 'r');
+    try {
+      const deadlineMid = Date.now() + 20;
+      const midRes = parseJsonlFd(
+        fdMid,
+        0,
+        statSync(fdMidPath).size,
+        () => {
+          while (Date.now() < deadlineMid + 2) {
+            // Busy-wait past deadline during line emission
+          }
+        },
+        { deadlineAt: deadlineMid },
+      );
+      assert.equal(midRes.timedOut, true);
+      assert.equal(midRes.processedLines, 1);
+    } finally {
+      closeSync(fdMid);
+    }
+
+    const fdTailPath = join(brainDir, 'timeout-tail.jsonl');
+    writeFileSync(
+      fdTailPath,
+      JSON.stringify({ step_index: 0, source: 'USER', type: 'USER_INPUT', content: 'final line without newline' }),
+      'utf8',
+    );
+    const fdTail = openSync(fdTailPath, 'r');
+    try {
+      const deadlineTail = Date.now() + 20;
+      const tailRes = parseJsonlFd(
+        fdTail,
+        0,
+        statSync(fdTailPath).size,
+        () => {
+          while (Date.now() < deadlineTail + 2) {
+            // Busy-wait past deadline on trailing line
+          }
+        },
+        { deadlineAt: deadlineTail },
+      );
+      assert.equal(tailRes.timedOut, true);
+      assert.equal(tailRes.processedLines, 1);
+    } finally {
+      closeSync(fdTail);
+    }
+
+    for (const [label, body] of [
+      ['ws-tail', '   '],
+      ['bad-json-tail', '{"incomplete_tail":'],
+      ['non-obj-tail', '[1,2,3]'],
+    ]) {
+      const p = join(brainDir, `timeout-${label}.jsonl`);
+      writeFileSync(p, body, 'utf8');
+      const fd = openSync(p, 'r');
+      try {
+        const expiredRes = parseJsonlFd(fd, 0, statSync(p).size, () => {}, { deadlineAt: Date.now() });
+        assert.equal(expiredRes.timedOut, true, `Expected timedOut: true for ${label}`);
+      } finally {
+        closeSync(fd);
+      }
+    }
+
+    writeConversationLog(brainDir, convId, 'transcript_full.jsonl', [
+      { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:00:00Z', content: longPrompt },
+      { step_index: 1, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:01:00Z', content: shortPrompt },
+    ]);
+
+    assert.deepEqual(searchTranscript(convId, 'TARGET_AFTER_HUGE_SUMMARY', {}, envOpts).hits.map(h => h.step_index), [0]);
+    assert.deepEqual(searchTranscript(convId, 'inner_literal_cfg', {}, envOpts).hits.map(h => h.step_index), [0]);
+    assert.equal(searchTranscript(convId, 'summary_boilerplate_padding', {}, envOpts).totalMatches, 0);
+    assert.equal(searchTranscript(convId, 'secret_outer_cfg', {}, envOpts).totalMatches, 0);
+
+    // transcript_read_steps returns raw_text intact with XML headers preserved
+    const readLong = readTranscriptSteps(convId, 0, 0, { max_chars: 3800 }, envOpts);
+    assert.ok(readLong.steps[0].content.includes('<ADDITIONAL_METADATA>'));
+    assert.ok(readLong.steps[0].content.includes('<CONTEXT_SUMMARY>'));
+
+    const readShort = readTranscriptSteps(convId, 1, 1, { max_chars: 3800 }, envOpts);
+    assert.equal(readShort.steps[0].content, shortPrompt);
+  });
+
+  it('suppresses SYSTEM_MESSAGE, CHECKPOINT, and anchored harness noise on all/tool while keeping legit mid-body reads', (t) => {
+    const { brainDir, envOpts } = makeSandbox(t);
+    const convId = 'conv-v11-noise';
+
+    writeConversationLog(brainDir, convId, 'transcript_full.jsonl', [
+      { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-01T10:00:00Z', content: 'NOISE_MARKER_KEY system notice.' },
+      { step_index: 1, source: 'SYSTEM', type: 'CHECKPOINT', created_at: '2026-12-01T10:01:00Z', content: 'NOISE_MARKER_KEY checkpoint snapshot.' },
+      { step_index: 2, source: 'TOOL', type: 'GENERIC', created_at: '2026-12-01T10:02:00Z', content: '  [AGY-CONTEXT-GUARD REHYDRATE v1] NOISE_MARKER_KEY injected.' },
+      { step_index: 3, source: 'TOOL', type: 'GENERIC', created_at: '2026-12-01T10:03:00Z', content: 'The following system message was injected\n<CONTEXT_SUMMARY>NOISE_MARKER_KEY summary</CONTEXT_SUMMARY>' },
+      { step_index: 4, source: 'TOOL', type: 'GENERIC', created_at: '2026-12-01T10:04:00Z', content: 'Reading src/extractor.mjs lines:\nconst tag = "<CONTEXT_SUMMARY>";\n// # Resuming from a compaction\nNOISE_MARKER_KEY legit tool read.' },
+      { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:05:00Z', content: 'Discussed <CONTEXT_SUMMARY> and NOISE_MARKER_KEY in docs.' },
+      { step_index: 6, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:06:00Z', content: 'Check NOISE_MARKER_KEY behavior.' },
+    ]);
+
+    const defaultAll = searchTranscript(convId, 'NOISE_MARKER_KEY', { role: 'all' }, envOpts);
+    assert.deepEqual(defaultAll.hits.map(h => h.step_index).sort((a, b) => a - b), [4, 5, 6]);
+
+    const defaultTool = searchTranscript(convId, 'NOISE_MARKER_KEY', { role: 'tool' }, envOpts);
+    assert.deepEqual(defaultTool.hits.map(h => h.step_index), [4]);
+
+    const withSysAll = searchTranscript(convId, 'NOISE_MARKER_KEY', { role: 'all', include_system: true }, envOpts);
+    assert.deepEqual(withSysAll.hits.map(h => h.step_index).sort((a, b) => a - b), [0, 1, 2, 3, 4, 5, 6]);
+
+    const withSysTool = searchTranscript(convId, 'NOISE_MARKER_KEY', { role: 'tool', include_system: true }, envOpts);
+    assert.deepEqual(withSysTool.hits.map(h => h.step_index).sort((a, b) => a - b), [2, 3, 4]);
+
+    const roleSystem = searchTranscript(convId, 'NOISE_MARKER_KEY', { role: 'system' }, envOpts);
+    assert.deepEqual(roleSystem.hits.map(h => h.step_index).sort((a, b) => a - b), [0, 1]);
+
+    // Same noise suppression applies in regex mode
+    const regexTool = searchTranscript(convId, 'NOISE_MARKER_KEY', { mode: 'regex', role: 'tool' }, envOpts);
+    assert.deepEqual(regexTool.hits.map(h => h.step_index), [4]);
+
+    // Timeline respects is_noise vs include_system
+    const timelineDefault = getTranscriptTimeline(convId, { kind: 'all', limit: 20 }, envOpts);
+    assert.deepEqual(timelineDefault.entries.map(e => e.step_index).sort((a, b) => a - b), [4, 5, 6]);
+
+    const timelineWithSys = getTranscriptTimeline(convId, { kind: 'all', limit: 20, include_system: true }, envOpts);
+    assert.deepEqual(timelineWithSys.entries.map(e => e.step_index).sort((a, b) => a - b), [0, 1, 2, 3, 4, 5, 6]);
+  });
+});
+
+// ============================================================================
+// 15. around_step / window & chars Counts
+// ============================================================================
+describe('15. around_step/window & chars Counts', () => {
+  it('supports around_step with default/bounded window, rejects mixed range args, and reports chars across tools', (t) => {
+    const { brainDir, envOpts } = makeSandbox(t);
+    const convId = 'conv-v11-around';
+
+    const longBody = 'CHARS_MARKER '.repeat(70); // 910 chars
+    const records = Array.from({ length: 16 }, (_, i) => ({
+      step_index: i,
+      source: i % 2 === 0 ? 'USER' : 'MODEL',
+      type: i % 2 === 0 ? 'USER_INPUT' : 'PLANNER_RESPONSE',
+      created_at: `2026-12-01T10:${String(i).padStart(2, '0')}:00Z`,
+      content: i === 6 ? longBody : `Step ${i} body`,
+    }));
+    writeConversationLog(brainDir, convId, 'transcript_full.jsonl', records);
+
+    // Default window = 2 -> [4..8]
+    const defaultWin = executeToolCall(
+      'transcript_read_steps',
+      { conversation_id: convId, around_step: 6 },
+      envOpts,
+    );
+    assert.notEqual(defaultWin.isError, true);
+    const defaultPayload = JSON.parse(defaultWin.content[0].text);
+    assert.equal(defaultPayload.around_step, 6);
+    assert.equal(defaultPayload.window, 2);
+    assert.equal(defaultPayload.startStep, 4);
+    assert.equal(defaultPayload.endStep, 8);
+    assert.deepEqual(defaultPayload.steps.map(s => s.step_index), [4, 5, 6, 7, 8]);
+
+    // Clamps lower bound to 0
+    const clampLow = readTranscriptSteps(convId, null, null, { around_step: 1, window: 4 }, envOpts);
+    assert.equal(clampLow.startStep, 0);
+    assert.equal(clampLow.endStep, 5);
+    assert.deepEqual(clampLow.steps.map(s => s.step_index), [0, 1, 2, 3, 4, 5]);
+
+    // Bounds 0 and 10
+    const winZero = readTranscriptSteps(convId, null, null, { around_step: 6, window: 0 }, envOpts);
+    assert.deepEqual(winZero.steps.map(s => s.step_index), [6]);
+    assert.equal(winZero.steps[0].chars, longBody.length);
+
+    const winTen = readTranscriptSteps(convId, null, null, { around_step: 6, window: 10 }, envOpts);
+    assert.equal(winTen.startStep, 0);
+    assert.equal(winTen.endStep, 16);
+    assert.equal(winTen.steps.length, 16);
+
+    // Chars preserved across search (FTS & regex), timeline, and truncated read_steps
+    const searchFts = searchTranscript(convId, 'CHARS_MARKER', {}, envOpts);
+    assert.equal(searchFts.hits[0].chars, longBody.length);
+    const searchRe = searchTranscript(convId, 'CHARS_MARKER', { mode: 'regex' }, envOpts);
+    assert.equal(searchRe.hits[0].chars, longBody.length);
+    const timeline = getTranscriptTimeline(convId, { kind: 'all', limit: 20 }, envOpts);
+    const tlStep6 = timeline.entries.find(e => e.step_index === 6);
+    assert.equal(tlStep6.chars, longBody.length);
+    const readClipped = readTranscriptSteps(convId, null, null, { around_step: 6, window: 0, max_chars: 200 }, envOpts);
+    assert.equal(readClipped.steps[0].chars, longBody.length);
+    assert.equal(readClipped.steps[0].truncated, true);
+
+    // Invalid combinations and bounds
+    const badCombos = [
+      { conversation_id: convId, start_step: 0, end_step: 2, around_step: 1 },
+      { conversation_id: convId, start_step: 0, end_step: 2, window: 2 },
+      { conversation_id: convId, window: 2 },
+      { conversation_id: convId },
+      { conversation_id: convId, around_step: 6, window: -1 },
+      { conversation_id: convId, around_step: 6, window: 11 },
+      { conversation_id: convId, around_step: Number.MAX_SAFE_INTEGER, window: 2 },
+    ];
+    for (const args of badCombos) {
+      const errRes = executeToolCall('transcript_read_steps', args, envOpts);
+      assert.equal(errRes.isError, true, `Expected error for ${JSON.stringify(args)}`);
+      assert.equal(JSON.parse(errRes.content[0].text).code, 'INVALID_ARGUMENT');
+    }
+  });
+});
+
+// ============================================================================
+// 16. transcript_list_sessions
+// ============================================================================
+describe('16. transcript_list_sessions', () => {
+  it('orders by reverse mtimeNs, filters query/workspace (Win vs POSIX), preserves >64KiB single-line, skips symlinks, fits <=4096B', (t) => {
+    const { root, brainDir, envOpts } = makeSandbox(t);
+
+    const oldFile = writeConversationLog(brainDir, 'conv-list-old', 'transcript_full.jsonl', [
+      {
+        step_index: 0,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T08:00:00Z',
+        content: 'Active Workspaces: D:\\projects\\win-service\n\n<USER_REQUEST>\nFix Windows service retry.\n</USER_REQUEST>',
+      },
+    ]).filePath;
+
+    const midFile = writeConversationLog(brainDir, 'conv-list-mid', 'transcript_full.jsonl', [
+      {
+        step_index: 0,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T09:00:00Z',
+        workspace: '/srv/posix\\dir',
+        content: 'Debug cache_budget_needle on POSIX workspace.',
+      },
+    ]).filePath;
+
+    const singleLineBigPayload = `${JSON.stringify({
+      step_index: 0,
+      source: 'USER',
+      type: 'USER_INPUT',
+      created_at: '2026-12-01T10:00:00Z',
+      content: `Active Workspaces: /srv/projects/bigline-app\n\n<USER_REQUEST>\nBIG_SINGLE_LINE_SESSION "escaped\\"quote"\n</USER_REQUEST> ${'x'.repeat(70000)}`,
+    })}\n`;
+    assert.ok(Buffer.byteLength(singleLineBigPayload, 'utf8') > 65536);
+    const bigSingleFile = writeConversationLog(brainDir, 'conv-list-single-big', 'transcript_full.jsonl', singleLineBigPayload).filePath;
+
+    const uncFile = writeConversationLog(brainDir, 'conv-list-unc', 'transcript_full.jsonl', [
+      {
+        step_index: 0,
+        source: 'USER',
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T08:30:00Z',
+        content: 'Active Workspaces: \\\\filesrv\\teamshare\\win-repo\n\n<USER_REQUEST>\nCheck UNC workspace normalization.\n</USER_REQUEST>',
+      },
+    ]).filePath;
+
+    const emptyFile = writeConversationLog(brainDir, 'conv-list-empty', 'transcript_full.jsonl', '').filePath;
+
+    // Distinct mtimes so ordering is deterministic: single-big > mid > unc > old > empty
+    const baseSec = Math.floor(Date.now() / 1000) - 200;
+    utimesSync(emptyFile, baseSec + 10, baseSec + 10);
+    utimesSync(oldFile, baseSec + 20, baseSec + 20);
+    utimesSync(uncFile, baseSec + 25, baseSec + 25);
+    utimesSync(midFile, baseSec + 30, baseSec + 30);
+    utimesSync(bigSingleFile, baseSec + 40, baseSec + 40);
+
+    // Also place a symlinked session dir, symlinked file, invalid dir, and regular file in brainDir
+    const outsideDir = join(root, 'outside-list');
+    mkdirSync(join(outsideDir, '.system_generated', 'logs'), { recursive: true });
+    writeFileSync(
+      join(outsideDir, '.system_generated', 'logs', 'transcript_full.jsonl'),
+      `${JSON.stringify({ step_index: 0, source: 'USER', type: 'USER_INPUT', content: 'OUTSIDE_SECRET_SESSION' })}\n`,
+      'utf8',
+    );
+    const symDirOk = trySymlink(outsideDir, join(brainDir, 'conv-list-symdir'), 'dir');
+    const symLogs = join(brainDir, 'conv-list-symfile', '.system_generated', 'logs');
+    mkdirSync(symLogs, { recursive: true });
+    const symFileOk = trySymlink(
+      join(outsideDir, '.system_generated', 'logs', 'transcript_full.jsonl'),
+      join(symLogs, 'transcript_full.jsonl'),
+      'file',
+    );
+    mkdirSync(join(brainDir, '.hidden-invalid-conv'), { recursive: true });
+    writeFileSync(join(brainDir, 'not-a-dir-entry.txt'), 'ignore', 'utf8');
+
+    const listedDefault = listRecentSessions({}, envOpts);
+    assert.equal(listedDefault.ok, true);
+    assert.deepEqual(
+      listedDefault.sessions.map(s => s.conversation_id),
+      ['conv-list-single-big', 'conv-list-mid', 'conv-list-unc', 'conv-list-old'],
+    );
+    const bigEntry = listedDefault.sessions.find(s => s.conversation_id === 'conv-list-single-big');
+    assert.ok(bigEntry.approx_steps >= 1);
+    assert.ok(bigEntry.size_bytes > 65536);
+    assert.ok(bigEntry.first_prompt.includes('BIG_SINGLE_LINE_SESSION'));
+    assert.ok(bigEntry.workspaces.includes('/srv/projects/bigline-app'));
+
+    // >64 KiB single-line session is discoverable by query, workspace filter, and cross-session search
+    assert.deepEqual(
+      listRecentSessions({ query: 'BIG_SINGLE_LINE_SESSION' }, envOpts).sessions.map(s => s.conversation_id),
+      ['conv-list-single-big'],
+    );
+    assert.deepEqual(
+      listRecentSessions({ workspace: '/srv/projects/bigline-app' }, envOpts).sessions.map(s => s.conversation_id),
+      ['conv-list-single-big'],
+    );
+    const bigCross = searchAcrossSessions('BIG_SINGLE_LINE_SESSION', { workspace: '/srv/projects/bigline-app' }, envOpts);
+    assert.deepEqual(bigCross.hits.map(h => h.conversation_id), ['conv-list-single-big']);
+
+    if (symDirOk || symFileOk) {
+      assert.equal(listedDefault.sessions.some(s => s.conversation_id.includes('sym')), false);
+    }
+
+    // include_empty: true surfaces empty session
+    const listedWithEmpty = listRecentSessions({ include_empty: true }, envOpts);
+    assert.deepEqual(
+      listedWithEmpty.sessions.map(s => s.conversation_id),
+      ['conv-list-single-big', 'conv-list-mid', 'conv-list-unc', 'conv-list-old', 'conv-list-empty'],
+    );
+
+    // Windows backslash, UNC path, vs POSIX slash workspace filter behavior
+    const winBackslash = listRecentSessions({ workspace: 'D:\\projects\\win-service' }, envOpts);
+    assert.deepEqual(winBackslash.sessions.map(s => s.conversation_id), ['conv-list-old']);
+
+    const winForward = listRecentSessions({ workspace: 'D:/projects/win-service' }, envOpts);
+    assert.deepEqual(winForward.sessions.map(s => s.conversation_id), ['conv-list-old']);
+
+    const uncBackslash = listRecentSessions({ workspace: '\\\\filesrv\\teamshare\\win-repo' }, envOpts);
+    assert.deepEqual(uncBackslash.sessions.map(s => s.conversation_id), ['conv-list-unc']);
+
+    const posixMismatch = listRecentSessions({ workspace: '/srv/posix/dir' }, envOpts);
+    assert.equal(posixMismatch.sessions.length, 0);
+
+    const posixExactBackslash = listRecentSessions({ workspace: '/srv/posix\\dir' }, envOpts);
+    assert.deepEqual(posixExactBackslash.sessions.map(s => s.conversation_id), ['conv-list-mid']);
+
+    // query filter matches prompt/workspace/conversation_id
+    assert.deepEqual(listRecentSessions({ query: 'cache_budget_needle' }, envOpts).sessions.map(s => s.conversation_id), ['conv-list-mid']);
+    assert.deepEqual(listRecentSessions({ query: 'conv-list-old' }, envOpts).sessions.map(s => s.conversation_id), ['conv-list-old']);
+
+    // EACCES discovery error must propagate partial: true on non-root POSIX
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const { brainDir: permBrain, envOpts: permOpts } = makeSandbox(t, 'agy-ts-list-eacces-');
+      writeConversationLog(permBrain, 'conv-eacces-ok', 'transcript_full.jsonl', [
+        { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:00:00Z', content: 'Accessible session' },
+      ]);
+      writeConversationLog(permBrain, 'conv-eacces-locked', 'transcript_full.jsonl', [
+        { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:01:00Z', content: 'Locked session' },
+      ]);
+      const lockedDir = join(permBrain, 'conv-eacces-locked');
+      chmodSync(lockedDir, 0o000);
+      try {
+        const eaccesRes = listRecentSessions({}, permOpts);
+        assert.equal(eaccesRes.ok, true);
+        assert.equal(eaccesRes.partial, true);
+        assert.ok(eaccesRes.total_scanned >= 2);
+        assert.deepEqual(eaccesRes.sessions.map(s => s.conversation_id), ['conv-eacces-ok']);
+      } finally {
+        chmodSync(lockedDir, 0o700);
+      }
+    }
+
+    // MAX_DISCOVERY_CANDIDATES (500) caps excessive brain directory scanning cleanly with partial: true
+    assert.equal(MAX_DISCOVERY_CANDIDATES, 500);
+    const { brainDir: capBrain, envOpts: capOpts } = makeSandbox(t, 'agy-ts-list-cap500-');
+    for (let i = 0; i < 505; i += 1) {
+      mkdirSync(join(capBrain, `conv-cap-${String(i).padStart(3, '0')}`), { recursive: true });
+    }
+    const capRes = listRecentSessions({}, capOpts);
+    assert.equal(capRes.ok, true);
+    assert.equal(capRes.partial, true);
+    assert.deepEqual(capRes.sessions, []);
+
+    // <= 4096 UTF-8 bytes valid JSON even on many sessions with oversized CJK prompts & workspaces
+    const { brainDir: bigBrain, envOpts: bigOpts } = makeSandbox(t, 'agy-ts-list-budget-');
+    const cjkPrompt = '超长中文会话列表提示词测试预算限制'.repeat(20);
+    for (let i = 0; i < 20; i += 1) {
+      writeConversationLog(bigBrain, `conv-budget-${String(i).padStart(2, '0')}`, 'transcript_full.jsonl', [
+        {
+          step_index: 0,
+          source: 'USER',
+          type: 'USER_INPUT',
+          created_at: '2026-12-01T10:00:00Z',
+          workspaces: [
+            `/srv/projects/very-long-workspace-alpha-${i}-${'w'.repeat(100)}`,
+            `/srv/projects/very-long-workspace-beta-${i}-${'w'.repeat(100)}`,
+            `/srv/projects/very-long-workspace-gamma-${i}-${'w'.repeat(100)}`,
+          ],
+          content: cjkPrompt,
+        },
+      ]);
+    }
+
+    const listTool = executeToolCall('transcript_list_sessions', { limit: 30 }, bigOpts);
+    assert.notEqual(listTool.isError, true);
+    const listText = listTool.content[0].text;
+    assert.ok(Buffer.byteLength(listText, 'utf8') <= MAX_RESPONSE_BYTES);
+    const parsedList = JSON.parse(listText);
+    assert.equal(parsedList.ok, true);
+    assert.ok(parsedList.sessions.length >= 1);
+
+    // Single oversized session forced through Phase 6 byte fitter remains valid <= 4096 bytes
+    const hugeSingle = fitPayloadToByteLimit({
+      ok: true,
+      sessions: [{
+        conversation_id: 'conv-oversized-single',
+        updated_at: '2026-12-01T10:00:00Z',
+        started_at: '2026-12-01T10:00:00Z',
+        approx_steps: 10,
+        size_bytes: 2048,
+        first_prompt: '多字节中文标题'.repeat(600),
+        workspaces: [
+          `/srv/projects/w1-${'a'.repeat(140)}`,
+          `/srv/projects/w2-${'b'.repeat(140)}`,
+          `/srv/projects/w3-${'c'.repeat(140)}`,
+        ],
+      }],
+      total_scanned: 1,
+      partial: false,
+    }, MAX_RESPONSE_BYTES);
+    assert.ok(Buffer.byteLength(hugeSingle.text, 'utf8') <= MAX_RESPONSE_BYTES);
+    assert.equal(JSON.parse(hugeSingle.text).ok, true);
+  });
+});
+
+// ============================================================================
+// 17. Cross-Session Search (conversation_id: "*")
+// ============================================================================
+describe('17. Cross-Session Search (conversation_id: "*")', () => {
+  it('enforces wildcard validation guards, global Stage 1 precedence, and cold >25 MiB skip without empty sqlite', (t) => {
+    const { brainDir, envOpts } = makeSandbox(t);
+
+    // validateConversationId('*') strictly rejects '*'
+    assert.throws(
+      () => validateConversationId('*'),
+      err => err && err.code === 'INVALID_CONVERSATION_ID',
+    );
+
+    // read_steps & timeline reject '*'
+    for (const [tool, args] of [
+      ['transcript_read_steps', { conversation_id: '*', start_step: 0, end_step: 1 }],
+      ['transcript_timeline', { conversation_id: '*' }],
+    ]) {
+      const res = executeToolCall(tool, args, envOpts);
+      assert.equal(res.isError, true);
+      assert.equal(JSON.parse(res.content[0].text).code, 'INVALID_CONVERSATION_ID');
+    }
+
+    // search with '*' rejects after_step/before_step; single-session rejects max_sessions/workspace
+    for (const args of [
+      { conversation_id: '*', query: 'foo', after_step: 0 },
+      { conversation_id: '*', query: 'foo', before_step: 5 },
+      { conversation_id: 'conv-v11-a', query: 'foo', max_sessions: 3 },
+      { conversation_id: 'conv-v11-a', query: 'foo', workspace: '/srv/projects/demo' },
+    ]) {
+      const res = executeToolCall('transcript_search', args, envOpts);
+      assert.equal(res.isError, true);
+      assert.equal(JSON.parse(res.content[0].text).code, 'INVALID_ARGUMENT');
+    }
+
+    // Global Stage 1 exact precedence over Stage 2 across sessions
+    const olderExactFile = writeConversationLog(brainDir, '11111111-2222-4333-8444-555555555555', 'transcript_full.jsonl', [
+      { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T08:00:00Z', content: '这里记录了精确匹配的 压缩 流程。' },
+    ]).filePath;
+    const newerSynFile = writeConversationLog(brainDir, 'conv-v11-newer-syn', 'transcript_full.jsonl', [
+      { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T12:00:00Z', content: 'Recent compaction run completed and threw exception.' },
+    ]).filePath;
+
+    const baseSec = Math.floor(Date.now() / 1000) - 100;
+    utimesSync(olderExactFile, baseSec + 10, baseSec + 10);
+    utimesSync(newerSynFile, baseSec + 50, baseSec + 50);
+
+    const globalExact = searchAcrossSessions('压缩', {}, envOpts);
+    assert.equal(globalExact.ok, true);
+    assert.equal(globalExact.cross_session, true);
+    assert.equal(globalExact.match_mode, 'exact');
+    assert.deepEqual(globalExact.hits.map(h => h.conversation_id), ['11111111-2222-4333-8444-555555555555']);
+
+    // When Stage 1 has 0 hits across ALL sessions, Stage 2 expands globally
+    const globalExpanded = searchAcrossSessions('报错', {}, envOpts);
+    assert.equal(globalExpanded.match_mode, 'expanded');
+    assert.deepEqual(globalExpanded.hits.map(h => h.conversation_id), ['conv-v11-newer-syn']);
+
+    // Cold > 25 MiB file skipped cleanly WITHOUT creating empty .sqlite cache file (FTS & regex)
+    const { brainDir: lgBrain, envOpts: lgOpts } = makeSandbox(t, 'agy-ts-cold25-');
+    const step0 = `${JSON.stringify({ step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:00:00Z', content: 'COLD_26MB_HEAD_PROMPT CROSS_SMALL_NEEDLE' })}\n`;
+    const bigPadLen = 25 * 1024 * 1024 + 4096;
+    const step1 = `${JSON.stringify({ step_index: 1, source: 'TOOL', type: 'GENERIC', created_at: '2026-12-01T10:01:00Z', content: 'p'.repeat(bigPadLen) })}\n`;
+    const hugeFile = writeConversationLog(lgBrain, 'conv-cold-over-25mb', 'transcript_full.jsonl', step0 + step1).filePath;
+    const smallFile = writeConversationLog(lgBrain, 'conv-small-valid', 'transcript_full.jsonl', [
+      { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T11:00:00Z', content: 'Found CROSS_SMALL_NEEDLE in normal session.' },
+    ]).filePath;
+    utimesSync(hugeFile, baseSec + 20, baseSec + 20);
+    utimesSync(smallFile, baseSec + 30, baseSec + 30);
+
+    const coldFts = searchAcrossSessions('CROSS_SMALL_NEEDLE', { max_sessions: 6 }, lgOpts);
+    assert.equal(coldFts.ok, true);
+    assert.equal(coldFts.skipped_large, 1);
+    assert.equal(coldFts.partial, true);
+    assert.equal(coldFts.sessions_searched, 1);
+    assert.deepEqual(coldFts.hits.map(h => h.conversation_id), ['conv-small-valid']);
+
+    const skippedDbPath = resolveCacheDbPath('conv-cold-over-25mb', lgOpts);
+    assert.equal(existsSync(skippedDbPath), false);
+    assert.equal(existsSync(`${skippedDbPath}-wal`), false);
+    assert.equal(existsSync(`${skippedDbPath}-shm`), false);
+
+    const coldRegex = searchAcrossSessions('CROSS_SMALL_NEEDLE', { mode: 'regex', max_sessions: 6 }, lgOpts);
+    assert.equal(coldRegex.ok, true);
+    assert.equal(coldRegex.skipped_large, 1);
+    assert.equal(coldRegex.partial, true);
+    assert.equal(coldRegex.sessions_searched, 1);
+    assert.deepEqual(coldRegex.hits.map(h => h.conversation_id), ['conv-small-valid']);
+    assert.equal(existsSync(skippedDbPath), false);
+  });
+});
+
+// ============================================================================
+// 18. Installer Swap Hardening & Rollback Safety
+// ============================================================================
+describe('18. Installer Swap Hardening & Rollback Safety', () => {
+  it('rejects foreign non-empty target, verifies 4 eager tools & 9 src modules, and rolls back safely on failure', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-ts-swap-'));
+    t.after(() => {
+      rmSync(root, { recursive: true, force: true });
+    });
+
+    // Rejects non-empty foreign target without plugin.json
+    const foreignNoManifest = join(root, 'foreign-no-manifest');
+    mkdirSync(foreignNoManifest, { recursive: true });
+    writeFileSync(join(foreignNoManifest, 'important.txt'), 'do-not-delete', 'utf8');
+    assert.throws(
+      () => installPlugin({ repoRoot: REPO_ROOT, targetDir: foreignNoManifest }),
+      /Refusing to overwrite existing non-empty directory/,
+    );
+    assert.equal(readFileSync(join(foreignNoManifest, 'important.txt'), 'utf8'), 'do-not-delete');
+
+    // Rejects non-empty foreign target with mismatched plugin.json name
+    const foreignOtherPlugin = join(root, 'foreign-other-plugin');
+    mkdirSync(foreignOtherPlugin, { recursive: true });
+    writeFileSync(join(foreignOtherPlugin, 'plugin.json'), JSON.stringify({ name: 'other-plugin' }), 'utf8');
+    writeFileSync(join(foreignOtherPlugin, 'keep.txt'), 'foreign-keep', 'utf8');
+    assert.throws(
+      () => installPlugin({ repoRoot: REPO_ROOT, targetDir: foreignOtherPlugin }),
+      /Refusing to overwrite existing non-empty directory/,
+    );
+    assert.equal(readFileSync(join(foreignOtherPlugin, 'keep.txt'), 'utf8'), 'foreign-keep');
+
+    // Rejects directory containing .git
+    const foreignGitDir = join(root, 'foreign-git');
+    mkdirSync(join(foreignGitDir, '.git'), { recursive: true });
+    writeFileSync(join(foreignGitDir, 'plugin.json'), JSON.stringify({ name: PLUGIN_ID }), 'utf8');
+    assert.throws(
+      () => installPlugin({ repoRoot: REPO_ROOT, targetDir: foreignGitDir }),
+      /\.git/,
+    );
+
+    // Fresh install retains mcp_config.json 4 eager:true tools and all 9 src/ modules
+    const installParent = join(root, 'installs');
+    const liveTarget = join(installParent, PLUGIN_ID);
+    installPlugin({ repoRoot: REPO_ROOT, targetDir: liveTarget });
+
+    const installedMcp = validateMcpConfig(join(liveTarget, 'mcp_config.json'));
+    assert.deepEqual(
+      Object.keys(installedMcp.mcpServers.fts.tools),
+      ['transcript_search', 'transcript_read_steps', 'transcript_timeline', 'transcript_list_sessions'],
+    );
+    for (const toolCfg of Object.values(installedMcp.mcpServers.fts.tools)) {
+      assert.equal(toolCfg.eager, true);
+    }
+
+    const expectedSrcModules = [
+      'paths.mjs',
+      'tokenizer.mjs',
+      'extractor.mjs',
+      'synonyms.mjs',
+      'sessions.mjs',
+      'store.mjs',
+      'tools.mjs',
+      'mcp-server.mjs',
+      'regex-worker.mjs',
+    ];
+    for (const modName of expectedSrcModules) {
+      assert.equal(existsSync(join(liveTarget, 'src', modName)), true, `Missing src/${modName}`);
+    }
+
+    // validateMcpConfig rejects missing eager:true or missing tool
+    const badMcpPath = join(root, 'bad-mcp.json');
+    const badMcpObj = structuredClone(installedMcp);
+    badMcpObj.mcpServers.fts.tools.transcript_list_sessions.eager = false;
+    writeFileSync(badMcpPath, JSON.stringify(badMcpObj), 'utf8');
+    assert.throws(() => validateMcpConfig(badMcpPath), /eager/);
+
+    // Pre-swap staging failure preserves existing installation completely
+    const brokenRepo = join(root, 'broken-repo');
+    mkdirSync(join(brokenRepo, 'src'), { recursive: true });
+    mkdirSync(join(brokenRepo, 'assets'), { recursive: true });
+    writeFileSync(join(brokenRepo, 'plugin.json'), readFileSync(join(REPO_ROOT, 'plugin.json'), 'utf8'), 'utf8');
+    writeFileSync(join(brokenRepo, 'mcp_config.json'), readFileSync(join(REPO_ROOT, 'mcp_config.json'), 'utf8'), 'utf8');
+    writeFileSync(join(brokenRepo, 'package.json'), readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'), 'utf8');
+    writeFileSync(join(brokenRepo, 'assets', 'logo.svg'), '<svg/>', 'utf8');
+    for (const modName of expectedSrcModules) {
+      if (modName !== 'regex-worker.mjs') {
+        writeFileSync(join(brokenRepo, 'src', modName), readFileSync(join(REPO_ROOT, 'src', modName), 'utf8'), 'utf8');
+      }
+    }
+
+    const origManifest = JSON.parse(readFileSync(join(liveTarget, 'plugin.json'), 'utf8'));
+    origManifest.version = '1.0.0-orig';
+    writeFileSync(join(liveTarget, 'plugin.json'), JSON.stringify(origManifest), 'utf8');
+    writeFileSync(join(liveTarget, 'assets', 'keep-sentinel.txt'), 'keep-orig-install', 'utf8');
+
+    assert.throws(
+      () => installPlugin({ repoRoot: brokenRepo, targetDir: liveTarget }),
+      /regex-worker\.mjs/,
+    );
+    assert.equal(JSON.parse(readFileSync(join(liveTarget, 'plugin.json'), 'utf8')).version, '1.0.0-orig');
+    assert.equal(readFileSync(join(liveTarget, 'assets', 'keep-sentinel.txt'), 'utf8'), 'keep-orig-install');
+    assert.deepEqual(readdirSync(installParent), [PLUGIN_ID]);
+
+    // Simulated swap, post-swap verify, fresh-install cleanup, and concurrent dev/ino mismatch guards
+    const installModuleUrl = pathToFileURL(join(REPO_ROOT, 'scripts', 'install.mjs')).href;
+    const buildHookFsCode = (mode) => `
+      import * as realFs from 'node:fs';
+      import { sep } from 'node:path';
+      export * from 'node:fs';
+      let swappedConcurrentOnce = false;
+      let swapFailedOnce = false;
+      export function renameSync(oldPath, newPath) {
+        if (
+          (${JSON.stringify(mode)} === 'swap' || ${JSON.stringify(mode)} === 'tamperedBackup')
+          && String(oldPath).includes('.tmp-install-')
+        ) {
+          swapFailedOnce = true;
+          const err = new Error('Simulated swap renameSync failure');
+          err.code = 'EIO';
+          throw err;
+        }
+        const res = realFs.renameSync(oldPath, newPath);
+        if (
+          ${JSON.stringify(mode)} === 'concurrentSwap'
+          && String(oldPath).includes('.tmp-install-')
+          && String(newPath).endsWith('target-concurrent-swap')
+        ) {
+          swappedConcurrentOnce = true;
+        }
+        return res;
+      }
+      export function lstatSync(targetPath, ...rest) {
+        if (
+          (${JSON.stringify(mode)} === 'postverify' || ${JSON.stringify(mode)} === 'freshPostverify')
+          && String(targetPath).includes(sep + ${JSON.stringify(mode === 'freshPostverify' ? 'target-fresh-fail' : 'target-rollback-verify')} + sep + 'src' + sep + 'regex-worker.mjs')
+        ) {
+          throw new Error('Simulated post-swap verifyInstalledPayload failure');
+        }
+        const st = realFs.lstatSync(targetPath, ...rest);
+        if (
+          ${JSON.stringify(mode)} === 'concurrentSwap'
+          && swappedConcurrentOnce
+          && String(targetPath).endsWith(sep + 'target-concurrent-swap')
+        ) {
+          const spoofedIno = typeof st.ino === 'bigint' ? st.ino + 1n : st.ino + 1;
+          return Object.create(st, {
+            ino: { value: spoofedIno, enumerable: true },
+            isSymbolicLink: { value: () => false },
+            isDirectory: { value: () => true },
+          });
+        }
+        if (
+          ${JSON.stringify(mode)} === 'tamperedBackup'
+          && swapFailedOnce
+          && String(targetPath).includes('.tmp-backup-')
+        ) {
+          const spoofedIno = typeof st.ino === 'bigint' ? st.ino + 1n : st.ino + 1;
+          return Object.create(st, {
+            ino: { value: spoofedIno, enumerable: true },
+            isSymbolicLink: { value: () => false },
+            isDirectory: { value: () => true },
+          });
+        }
+        return st;
+      }
+    `;
+
+    const runHookedInstall = async (mode, fn) => {
+      const queryTag = `rollbackMode=${mode}`;
+      let hookHandle = null;
+      if (typeof registerHooks === 'function') {
+        hookHandle = registerHooks({
+          resolve(specifier, context, nextResolve) {
+            if (specifier === 'node:fs' && context.parentURL?.includes(queryTag)) {
+              return {
+                shortCircuit: true,
+                url: `data:text/javascript,${encodeURIComponent(buildHookFsCode(mode))}`,
+              };
+            }
+            return nextResolve(specifier, context);
+          },
+        });
+      } else if (typeof register === 'function') {
+        const loaderCode = `
+          const fsUrl = ${JSON.stringify(`data:text/javascript,${encodeURIComponent(buildHookFsCode(mode))}`)};
+          export async function resolve(specifier, context, nextResolve) {
+            if (specifier === 'node:fs' && context.parentURL?.includes(${JSON.stringify(queryTag)})) {
+              return { shortCircuit: true, url: fsUrl };
+            }
+            return nextResolve(specifier, context);
+          }
+        `;
+        register(`data:text/javascript,${encodeURIComponent(loaderCode)}`);
+      }
+      try {
+        const hookedInstall = await import(`${installModuleUrl}?${queryTag}`);
+        return fn(hookedInstall);
+      } finally {
+        hookHandle?.deregister?.();
+      }
+    };
+
+    for (const [mode, dirName] of [
+      ['swap', 'target-rollback-swap'],
+      ['postverify', 'target-rollback-verify'],
+    ]) {
+      const rbParent = join(root, `rb-parent-${mode}`);
+      const rbTarget = join(rbParent, dirName);
+      installPlugin({ repoRoot: REPO_ROOT, targetDir: rbTarget });
+      const seededManifest = JSON.parse(readFileSync(join(rbTarget, 'plugin.json'), 'utf8'));
+      seededManifest.version = '1.0.0-orig';
+      writeFileSync(join(rbTarget, 'plugin.json'), JSON.stringify(seededManifest), 'utf8');
+      writeFileSync(join(rbTarget, 'assets', 'keep-sentinel.txt'), 'keep-orig-install', 'utf8');
+
+      await runHookedInstall(mode, (hookedInstall) => {
+        assert.throws(
+          () => hookedInstall.installPlugin({ repoRoot: REPO_ROOT, targetDir: rbTarget }),
+          mode === 'swap' ? /Simulated swap renameSync failure/ : /Simulated post-swap verifyInstalledPayload failure/,
+        );
+      });
+
+      assert.equal(JSON.parse(readFileSync(join(rbTarget, 'plugin.json'), 'utf8')).version, '1.0.0-orig');
+      assert.equal(readFileSync(join(rbTarget, 'assets', 'keep-sentinel.txt'), 'utf8'), 'keep-orig-install');
+      assert.deepEqual(readdirSync(rbParent), [dirName]);
+    }
+
+    // Fresh install (backupDir === null) where post-swap verify fails cleans up broken partial targetDir
+    const freshFailParent = join(root, 'rb-parent-fresh');
+    const freshFailTarget = join(freshFailParent, 'target-fresh-fail');
+    await runHookedInstall('freshPostverify', (hookedInstall) => {
+      assert.throws(
+        () => hookedInstall.installPlugin({ repoRoot: REPO_ROOT, targetDir: freshFailTarget }),
+        /Simulated post-swap verifyInstalledPayload failure/,
+      );
+    });
+    assert.equal(existsSync(freshFailTarget), false);
+    assert.deepEqual(readdirSync(freshFailParent), []);
+
+    // Concurrent dev/ino mismatch after swap preserves backupDir and refuses deleting foreign target
+    const concParent = join(root, 'rb-parent-concurrent');
+    const concTarget = join(concParent, 'target-concurrent-swap');
+    installPlugin({ repoRoot: REPO_ROOT, targetDir: concTarget });
+    writeFileSync(join(concTarget, 'assets', 'keep-sentinel.txt'), 'keep-backup-safe', 'utf8');
+    await runHookedInstall('concurrentSwap', (hookedInstall) => {
+      assert.throws(
+        () => hookedInstall.installPlugin({ repoRoot: REPO_ROOT, targetDir: concTarget }),
+        /Preserved backup at/,
+      );
+    });
+    const concEntries = readdirSync(concParent);
+    const preservedBackup = concEntries.find(name => name.startsWith('.tmp-backup-'));
+    assert.ok(preservedBackup, `Expected preserved backup dir in ${JSON.stringify(concEntries)}`);
+    assert.equal(
+      readFileSync(join(concParent, preservedBackup, 'assets', 'keep-sentinel.txt'), 'utf8'),
+      'keep-backup-safe',
+    );
+
+    // Backup identity mismatch during rollback aborts restore and preserves backupDir intact
+    const tamperedParent = join(root, 'rb-parent-tampered-backup');
+    const tamperedTarget = join(tamperedParent, 'target-tampered-backup');
+    installPlugin({ repoRoot: REPO_ROOT, targetDir: tamperedTarget });
+    writeFileSync(join(tamperedTarget, 'assets', 'keep-sentinel.txt'), 'keep-tampered-backup', 'utf8');
+    await runHookedInstall('tamperedBackup', (hookedInstall) => {
+      assert.throws(
+        () => hookedInstall.installPlugin({ repoRoot: REPO_ROOT, targetDir: tamperedTarget }),
+        /identity changed unexpectedly.*Preserved backup at/,
+      );
+    });
+    assert.equal(existsSync(tamperedTarget), false);
+    const tamperedEntries = readdirSync(tamperedParent);
+    const preservedTamperedBackup = tamperedEntries.find(name => name.startsWith('.tmp-backup-'));
+    assert.ok(preservedTamperedBackup, `Expected preserved backup dir in ${JSON.stringify(tamperedEntries)}`);
+    assert.equal(
+      readFileSync(join(tamperedParent, preservedTamperedBackup, 'assets', 'keep-sentinel.txt'), 'utf8'),
+      'keep-tampered-backup',
+    );
   });
 });

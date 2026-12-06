@@ -1,10 +1,10 @@
 {
   "name": "agy-transcript-search",
-  "version": "1.0.1",
-  "description": "Zero-dependency local MCP plugin for strictly read-only incremental SQLite FTS5 search across Antigravity transcripts.",
+  "version": "1.1.0",
+  "description": "Zero-dependency local MCP plugin for strictly read-only incremental SQLite FTS5 and regex search across Antigravity transcripts.",
   "type": "module",
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "check": "node -e \"import('node:fs').then(async fs=>{const path=await import('node:path');const {execFileSync}=await import('node:child_process');let count=0;const walk=dir=>{if(!fs.existsSync(dir))return;for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const full=path.join(dir,entry.name);if(entry.isDirectory())walk(full);else if(entry.isFile()&&entry.name.endsWith('.mjs')){execFileSync(process.execPath,['--check',full],{stdio:'inherit'});count+=1;}}};for(const root of ['src','scripts','test'])walk(root);if(count===0)throw new Error('No .mjs files found to check');})\"",

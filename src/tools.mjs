@@ -1,9 +1,12 @@
 import { validateConversationId } from './paths.mjs';
+import { listRecentSessions } from './sessions.mjs';
 import {
   getTranscriptTimeline,
   readTranscriptSteps,
+  searchAcrossSessions,
   searchTranscript,
 } from './store.mjs';
+import { compileSafeRegex } from './tokenizer.mjs';
 
 export const MAX_RESPONSE_BYTES = 4096;
 
@@ -12,24 +15,52 @@ const STATIC_TRUNCATED_FALLBACK = '{"ok":true,"truncated":true}';
 
 const VALID_ROLES = new Set(['all', 'user', 'assistant', 'error', 'tool', 'system']);
 const VALID_SORTS = new Set(['hybrid', 'recent', 'relevance']);
+const VALID_MODES = new Set(['fts', 'regex']);
 const VALID_TIMELINE_KINDS = new Set(['user', 'files', 'all']);
+
+const MAX_QUERY_CHARS = 2000;
+const MAX_FILTER_STRING_CHARS = 256;
+
+function makeCodedError(message, code) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
 
 export const TOOL_DEFINITIONS = [
   {
     name: 'transcript_search',
     description:
-      'Search a single Antigravity conversation transcript locally (read-only) by keywords, code identifiers, error codes, file paths, or CJK phrases. Prefer this after /compact instead of reading raw transcript*.jsonl.',
+      'Search a single Antigravity conversation transcript (or recent sessions via conversation_id="*") locally (read-only). Supports FTS5 with explicit uppercase OR, automatic CJK<->EN synonym expansion & relaxation, ReDoS-safe regex mode, and noise filtering. Prefer this after /compact instead of reading raw transcript*.jsonl.',
     inputSchema: {
       type: 'object',
       properties: {
         conversation_id: {
           type: 'string',
-          description: 'Target conversation identifier.',
+          description: 'Target conversation identifier, or "*" to search across recent conversations.',
         },
         query: {
           type: 'string',
           minLength: 1,
-          description: 'Search query supporting English/code tokens and CJK terms.',
+          description:
+            'Search query (FTS5 keywords/CJK/explicit uppercase OR, or regex pattern when mode="regex").',
+        },
+        mode: {
+          type: 'string',
+          enum: ['fts', 'regex'],
+          default: 'fts',
+          description: 'Search mode: "fts" (default) or ReDoS-safe "regex".',
+        },
+        expand: {
+          type: 'boolean',
+          default: true,
+          description:
+            'Enable automatic bilingual CJK<->EN synonym expansion and query relaxation on 0 hits (FTS mode only).',
+        },
+        include_system: {
+          type: 'boolean',
+          default: false,
+          description: 'Include boilerplate system, checkpoint, and rehydration noise steps when true.',
         },
         role: {
           type: 'string',
@@ -40,12 +71,12 @@ export const TOOL_DEFINITIONS = [
         after_step: {
           type: 'integer',
           minimum: 0,
-          description: 'Inclusive minimum step_index.',
+          description: 'Inclusive minimum step_index (single conversation only).',
         },
         before_step: {
           type: 'integer',
           minimum: 0,
-          description: 'Inclusive maximum step_index.',
+          description: 'Inclusive maximum step_index (single conversation only).',
         },
         sort: {
           type: 'string',
@@ -59,6 +90,17 @@ export const TOOL_DEFINITIONS = [
           maximum: 20,
           default: 8,
           description: 'Maximum number of hits to return (1..20).',
+        },
+        max_sessions: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 15,
+          default: 6,
+          description: 'Maximum recent sessions to scan when conversation_id is "*" (1..15).',
+        },
+        workspace: {
+          type: 'string',
+          description: 'Filter candidate sessions by workspace substring when conversation_id is "*".',
         },
       },
       required: ['conversation_id', 'query'],
@@ -74,7 +116,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'transcript_read_steps',
     description:
-      'Read an inclusive range of steps from a single conversation transcript locally (read-only) within a bounded <=4KB response budget, with next_step pagination.',
+      'Read an inclusive step range (start_step..end_step) or contextual window (around_step +/- window) from a single conversation transcript locally (read-only) within a bounded <=4KB response budget, with next_step pagination.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -85,12 +127,27 @@ export const TOOL_DEFINITIONS = [
         start_step: {
           type: 'integer',
           minimum: 0,
-          description: 'Inclusive starting step_index.',
+          description:
+            'Inclusive starting step_index (requires end_step; mutually exclusive with around_step/window).',
         },
         end_step: {
           type: 'integer',
           minimum: 0,
-          description: 'Inclusive ending step_index.',
+          description:
+            'Inclusive ending step_index (requires start_step; mutually exclusive with around_step/window).',
+        },
+        around_step: {
+          type: 'integer',
+          minimum: 0,
+          description:
+            'Center step_index for contextual window reading (mutually exclusive with start_step/end_step).',
+        },
+        window: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 10,
+          default: 2,
+          description: 'Steps before and after around_step to include (0..10, default 2; requires around_step).',
         },
         max_chars: {
           type: 'integer',
@@ -100,7 +157,7 @@ export const TOOL_DEFINITIONS = [
           description: 'Maximum total step content characters (200..3800).',
         },
       },
-      required: ['conversation_id', 'start_step', 'end_step'],
+      required: ['conversation_id'],
       additionalProperties: false,
     },
     annotations: {
@@ -134,8 +191,52 @@ export const TOOL_DEFINITIONS = [
           default: 20,
           description: 'Maximum number of recent timeline entries (1..50).',
         },
+        include_system: {
+          type: 'boolean',
+          default: false,
+          description: 'Include boilerplate system, checkpoint, and rehydration noise steps when true.',
+        },
       },
       required: ['conversation_id'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: 'transcript_list_sessions',
+    description:
+      'List recent Antigravity conversation sessions locally (read-only) sorted by modification time, with cleaned first_prompt previews, approximate step counts, and detected workspace hints.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 30,
+          default: 10,
+          description: 'Maximum number of recent sessions to return (1..30).',
+        },
+        query: {
+          type: 'string',
+          description:
+            'Optional case-insensitive substring filter matching conversation_id, first_prompt, or workspaces.',
+        },
+        workspace: {
+          type: 'string',
+          description: 'Optional case-insensitive substring filter matching session workspaces.',
+        },
+        include_empty: {
+          type: 'boolean',
+          default: false,
+          description: 'Include sessions with zero detected steps and no prompt.',
+        },
+      },
+      required: [],
       additionalProperties: false,
     },
     annotations: {
@@ -151,22 +252,36 @@ const ALLOWED_KEYS = {
   transcript_search: new Set([
     'conversation_id',
     'query',
+    'mode',
+    'expand',
+    'include_system',
     'role',
     'after_step',
     'before_step',
     'sort',
     'limit',
+    'max_sessions',
+    'workspace',
   ]),
   transcript_read_steps: new Set([
     'conversation_id',
     'start_step',
     'end_step',
+    'around_step',
+    'window',
     'max_chars',
   ]),
   transcript_timeline: new Set([
     'conversation_id',
     'kind',
     'limit',
+    'include_system',
+  ]),
+  transcript_list_sessions: new Set([
+    'limit',
+    'query',
+    'workspace',
+    'include_empty',
   ]),
 };
 
@@ -209,7 +324,7 @@ function sanitizeEcho(value, maxChars = 64) {
 function assertAllowedKeys(args, allowedSet) {
   for (const key of Object.keys(args)) {
     if (!allowedSet.has(key)) {
-      throw new Error(`Unexpected argument: ${sanitizeEcho(key, 64)}`);
+      throw makeCodedError(`Unexpected argument: ${sanitizeEcho(key, 64)}`, 'INVALID_ARGUMENT');
     }
   }
 }
@@ -253,6 +368,7 @@ function getListFieldAndTextKey(obj) {
   if (Array.isArray(obj.hits)) return { listKey: 'hits', textKey: 'snippet' };
   if (Array.isArray(obj.steps)) return { listKey: 'steps', textKey: 'content' };
   if (Array.isArray(obj.entries)) return { listKey: 'entries', textKey: 'summary' };
+  if (Array.isArray(obj.sessions)) return { listKey: 'sessions', textKey: 'first_prompt' };
   return { listKey: null, textKey: null };
 }
 
@@ -275,11 +391,32 @@ function capFilesArrays(list, maxFiles = 5, maxPathChars = 96) {
   }
 }
 
+function capWorkspacesArrays(list, maxWorkspaces = 2, maxPathChars = 80) {
+  for (const item of list) {
+    if (Array.isArray(item?.workspaces) && item.workspaces.length > 0) {
+      item.workspaces = item.workspaces
+        .slice(0, maxWorkspaces)
+        .map((w) => clipChars(String(w), maxPathChars));
+    }
+  }
+}
+
+function capExpandedTerms(obj, maxTerms = 8, maxTermChars = 48) {
+  if (Array.isArray(obj?.expanded_terms) && obj.expanded_terms.length > 0) {
+    obj.expanded_terms = obj.expanded_terms
+      .slice(0, maxTerms)
+      .map((term) => clipChars(String(term), maxTermChars));
+  }
+}
+
 /**
  * Fit a tool response payload within a strict UTF-8 byte limit without ever
  * producing invalid truncated JSON.
  */
 export function fitPayloadToByteLimit(payload, maxBytes = MAX_RESPONSE_BYTES) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 128) {
+    throw makeCodedError('maxBytes must be a safe integer >= 128', 'INVALID_ARGUMENT');
+  }
   const obj = structuredClone(payload);
   let text = JSON.stringify(obj);
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
@@ -293,13 +430,16 @@ export function fitPayloadToByteLimit(payload, maxBytes = MAX_RESPONSE_BYTES) {
 
   const { listKey, textKey } = getListFieldAndTextKey(obj);
   if (!listKey) {
+    if (Array.isArray(obj.expanded_terms)) {
+      delete obj.expanded_terms;
+    }
     text = JSON.stringify(obj);
     if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
       return { text, payload: obj, trimmed: true };
     }
     const fallback = {
       ok: Boolean(obj.ok),
-      found: Boolean(obj.found),
+      ...(Object.hasOwn(obj, 'found') ? { found: Boolean(obj.found) } : {}),
       truncated: true,
     };
     if (typeof obj.conversationId === 'string') {
@@ -342,15 +482,17 @@ export function fitPayloadToByteLimit(payload, maxBytes = MAX_RESPONSE_BYTES) {
     0
   );
 
-  // Phase 1: Gently shrink text fields down to 120 chars before touching files.
+  // Phase 1: Gently shrink text fields down to 120 chars before touching secondary arrays.
   while (Buffer.byteLength(JSON.stringify(obj), 'utf8') > maxBytes && maxTextLen > 120) {
     maxTextLen = Math.max(120, Math.floor(maxTextLen * 0.65));
     shrinkItemsTextToMaxLen(list, textKey, listKey, maxTextLen);
   }
 
-  // Phase 2: Cap large files arrays (max 5 paths) before shrinking text below 120 chars.
+  // Phase 2: Cap files/workspaces arrays and expanded_terms before shrinking text below 120 chars.
   if (Buffer.byteLength(JSON.stringify(obj), 'utf8') > maxBytes) {
     capFilesArrays(list, 5, 96);
+    capWorkspacesArrays(list, 2, 80);
+    capExpandedTerms(obj, 8, 48);
   }
 
   // Phase 3: Shrink text fields further from 120 down to 48 chars if still over limit.
@@ -359,12 +501,18 @@ export function fitPayloadToByteLimit(payload, maxBytes = MAX_RESPONSE_BYTES) {
     shrinkItemsTextToMaxLen(list, textKey, listKey, maxTextLen);
   }
 
-  // Phase 4: Clear files arrays if still over limit.
+  // Phase 4: Clear secondary metadata arrays (files, workspaces, expanded_terms) before dropping items.
   if (Buffer.byteLength(JSON.stringify(obj), 'utf8') > maxBytes) {
     for (const item of list) {
       if (Array.isArray(item?.files) && item.files.length > 0) {
         item.files = [];
       }
+      if (Array.isArray(item?.workspaces) && item.workspaces.length > 0) {
+        item.workspaces = [];
+      }
+    }
+    if (Array.isArray(obj.expanded_terms)) {
+      delete obj.expanded_terms;
     }
   }
 
@@ -392,6 +540,12 @@ export function fitPayloadToByteLimit(payload, maxBytes = MAX_RESPONSE_BYTES) {
     if (Array.isArray(item.files) && item.files.length > 0) {
       item.files = [];
     }
+    if (Array.isArray(item.workspaces) && item.workspaces.length > 0) {
+      item.workspaces = [];
+    }
+    if (Array.isArray(obj.expanded_terms)) {
+      delete obj.expanded_terms;
+    }
     if (typeof item.source === 'string' && item.source.length > 64) {
       item.source = clipChars(item.source, 64);
     }
@@ -401,14 +555,30 @@ export function fitPayloadToByteLimit(payload, maxBytes = MAX_RESPONSE_BYTES) {
     if (typeof item.created_at === 'string' && item.created_at.length > 64) {
       item.created_at = clipChars(item.created_at, 64);
     }
+    if (typeof item.updated_at === 'string' && item.updated_at.length > 64) {
+      item.updated_at = clipChars(item.updated_at, 64);
+    }
+    if (typeof item.started_at === 'string' && item.started_at.length > 64) {
+      item.started_at = clipChars(item.started_at, 64);
+    }
+    if (typeof item.conversation_id === 'string' && item.conversation_id.length > 128) {
+      item.conversation_id = clipChars(item.conversation_id, 128);
+    }
     const fullItemText = typeof item[textKey] === 'string' ? item[textKey] : '';
     if (listKey === 'steps') {
       item.truncated = true;
     }
-    const fittedJson = fitStringFieldByJsonBytes(fullItemText, maxBytes, (candidate) => {
+    let fittedJson = fitStringFieldByJsonBytes(fullItemText, maxBytes, (candidate) => {
       item[textKey] = candidate;
       return JSON.stringify(obj);
     });
+    if (fittedJson === null && typeof obj.query === 'string' && obj.query.length > 32) {
+      obj.query = clipChars(obj.query, 32);
+      fittedJson = fitStringFieldByJsonBytes(fullItemText, maxBytes, (candidate) => {
+        item[textKey] = candidate;
+        return JSON.stringify(obj);
+      });
+    }
     if (fittedJson !== null) {
       return { text: fittedJson, payload: JSON.parse(fittedJson), trimmed: true };
     }
@@ -427,7 +597,7 @@ export function fitPayloadToByteLimit(payload, maxBytes = MAX_RESPONSE_BYTES) {
 
   const minimal = {
     ok: Boolean(obj.ok),
-    found: Boolean(obj.found),
+    ...(Object.hasOwn(obj, 'found') ? { found: Boolean(obj.found) } : {}),
     truncated: true,
     ...(listKey === 'steps' && Number.isInteger(obj.next_step) ? { next_step: obj.next_step } : {}),
     [listKey]: [],
@@ -488,60 +658,142 @@ function makeErrorResult(err) {
   };
 }
 
+function validateFilterString(value, fieldName, maxChars = MAX_FILTER_STRING_CHARS) {
+  if (typeof value !== 'string') {
+    throw makeCodedError(`${fieldName} must be a string`, 'INVALID_ARGUMENT');
+  }
+  if (value.includes('\0')) {
+    throw makeCodedError(`${fieldName} must not contain NUL bytes`, 'INVALID_ARGUMENT');
+  }
+  if (value.length > maxChars) {
+    throw makeCodedError(`${fieldName} must be at most ${maxChars} characters`, 'INVALID_ARGUMENT');
+  }
+  return value;
+}
+
 function validateAndRunSearch(args, opts) {
   assertAllowedKeys(args, ALLOWED_KEYS.transcript_search);
-  const conversationId = validateConversationId(args.conversation_id);
 
-  if (typeof args.query !== 'string' || args.query.trim().length === 0) {
-    throw new Error('query must be a non-empty string');
+  // Sentinel "*" is accepted ONLY here to dispatch to cross-session search;
+  // validateConversationId('*') in paths.mjs remains strict and throws INVALID_CONVERSATION_ID.
+  const isCrossSession = args.conversation_id === '*';
+  const conversationId = isCrossSession ? '*' : validateConversationId(args.conversation_id);
+
+  const mode = args.mode === undefined ? 'fts' : args.mode;
+  if (typeof mode !== 'string' || !VALID_MODES.has(mode)) {
+    throw makeCodedError(`mode must be one of: ${Array.from(VALID_MODES).join(', ')}`, 'INVALID_ARGUMENT');
   }
-  if (args.query.includes('\0')) {
-    throw new Error('query must not contain NUL bytes');
+
+  if (mode === 'regex') {
+    if (typeof args.query !== 'string' || args.query.trim().length === 0) {
+      throw makeCodedError('Invalid regex: pattern must be a non-empty string', 'INVALID_REGEX');
+    }
+    compileSafeRegex(args.query);
+  } else {
+    if (typeof args.query !== 'string' || args.query.trim().length === 0) {
+      throw makeCodedError('query must be a non-empty string', 'INVALID_ARGUMENT');
+    }
+    if (args.query.includes('\0')) {
+      throw makeCodedError('query must not contain NUL bytes', 'INVALID_ARGUMENT');
+    }
+    if (args.query.length > MAX_QUERY_CHARS) {
+      throw makeCodedError(`query must be at most ${MAX_QUERY_CHARS} characters`, 'INVALID_ARGUMENT');
+    }
   }
-  if (args.query.length > 2000) {
-    throw new Error('query must be at most 2000 characters');
+
+  if (args.expand !== undefined && typeof args.expand !== 'boolean') {
+    throw makeCodedError('expand must be a boolean', 'INVALID_ARGUMENT');
   }
+  const expand = args.expand === undefined ? true : args.expand;
+
+  if (args.include_system !== undefined && typeof args.include_system !== 'boolean') {
+    throw makeCodedError('include_system must be a boolean', 'INVALID_ARGUMENT');
+  }
+  const includeSystem = args.include_system === undefined ? false : args.include_system;
 
   const role = args.role === undefined ? 'all' : args.role;
   if (typeof role !== 'string' || !VALID_ROLES.has(role)) {
-    throw new Error(`role must be one of: ${Array.from(VALID_ROLES).join(', ')}`);
+    throw makeCodedError(`role must be one of: ${Array.from(VALID_ROLES).join(', ')}`, 'INVALID_ARGUMENT');
   }
 
   const sort = args.sort === undefined ? 'hybrid' : args.sort;
   if (typeof sort !== 'string' || !VALID_SORTS.has(sort)) {
-    throw new Error(`sort must be one of: ${Array.from(VALID_SORTS).join(', ')}`);
+    throw makeCodedError(`sort must be one of: ${Array.from(VALID_SORTS).join(', ')}`, 'INVALID_ARGUMENT');
   }
 
-  if (args.after_step !== undefined && (!Number.isInteger(args.after_step) || args.after_step < 0)) {
-    throw new Error('after_step must be a non-negative integer');
+  const limit = args.limit === undefined ? 8 : args.limit;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
+    throw makeCodedError('limit must be an integer between 1 and 20', 'INVALID_ARGUMENT');
   }
-  if (args.before_step !== undefined && (!Number.isInteger(args.before_step) || args.before_step < 0)) {
-    throw new Error('before_step must be a non-negative integer');
+
+  if (isCrossSession) {
+    if (args.after_step !== undefined || args.before_step !== undefined) {
+      throw makeCodedError(
+        'after_step and before_step are not supported when conversation_id is "*"',
+        'INVALID_ARGUMENT',
+      );
+    }
+
+    const maxSessions = args.max_sessions === undefined ? 6 : args.max_sessions;
+    if (!Number.isInteger(maxSessions) || maxSessions < 1 || maxSessions > 15) {
+      throw makeCodedError('max_sessions must be an integer between 1 and 15', 'INVALID_ARGUMENT');
+    }
+
+    if (args.workspace !== undefined) {
+      validateFilterString(args.workspace, 'workspace', MAX_FILTER_STRING_CHARS);
+    }
+
+    return searchAcrossSessions(
+      args.query,
+      {
+        mode,
+        expand,
+        include_system: includeSystem,
+        role,
+        sort,
+        limit,
+        max_sessions: maxSessions,
+        ...(args.workspace !== undefined ? { workspace: args.workspace } : {}),
+      },
+      opts,
+    );
+  }
+
+  if (args.max_sessions !== undefined || args.workspace !== undefined) {
+    throw makeCodedError(
+      'max_sessions and workspace are only supported when conversation_id is "*"',
+      'INVALID_ARGUMENT',
+    );
+  }
+
+  if (args.after_step !== undefined && (!Number.isSafeInteger(args.after_step) || args.after_step < 0)) {
+    throw makeCodedError('after_step must be a non-negative safe integer', 'INVALID_ARGUMENT');
+  }
+  if (args.before_step !== undefined && (!Number.isSafeInteger(args.before_step) || args.before_step < 0)) {
+    throw makeCodedError('before_step must be a non-negative safe integer', 'INVALID_ARGUMENT');
   }
   if (
     args.after_step !== undefined &&
     args.before_step !== undefined &&
     args.after_step > args.before_step
   ) {
-    throw new Error('after_step must be <= before_step');
-  }
-
-  const limit = args.limit === undefined ? 8 : args.limit;
-  if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
-    throw new Error('limit must be an integer between 1 and 20');
+    throw makeCodedError('after_step must be <= before_step', 'INVALID_ARGUMENT');
   }
 
   return searchTranscript(
     conversationId,
     args.query,
     {
+      mode,
+      expand,
+      include_system: includeSystem,
       role,
       after_step: args.after_step,
       before_step: args.before_step,
       sort,
       limit,
     },
-    opts
+    opts,
   );
 }
 
@@ -549,27 +801,65 @@ function validateAndRunReadSteps(args, opts) {
   assertAllowedKeys(args, ALLOWED_KEYS.transcript_read_steps);
   const conversationId = validateConversationId(args.conversation_id);
 
-  if (!Number.isInteger(args.start_step) || args.start_step < 0) {
-    throw new Error('start_step must be a non-negative integer');
+  const hasRange = args.start_step !== undefined || args.end_step !== undefined;
+  const hasAround = args.around_step !== undefined || args.window !== undefined;
+
+  if (hasRange && hasAround) {
+    throw makeCodedError(
+      'start_step/end_step and around_step/window are mutually exclusive',
+      'INVALID_ARGUMENT',
+    );
   }
-  if (!Number.isInteger(args.end_step) || args.end_step < 0) {
-    throw new Error('end_step must be a non-negative integer');
-  }
-  if (args.start_step > args.end_step) {
-    throw new Error('start_step must be <= end_step');
+  if (!hasRange && !hasAround) {
+    throw makeCodedError(
+      'Must provide either start_step and end_step, or around_step',
+      'INVALID_ARGUMENT',
+    );
   }
 
   const maxChars = args.max_chars === undefined ? 3200 : args.max_chars;
   if (!Number.isInteger(maxChars) || maxChars < 200 || maxChars > 3800) {
-    throw new Error('max_chars must be an integer between 200 and 3800');
+    throw makeCodedError('max_chars must be an integer between 200 and 3800', 'INVALID_ARGUMENT');
+  }
+
+  if (hasRange) {
+    if (!Number.isSafeInteger(args.start_step) || args.start_step < 0) {
+      throw makeCodedError('start_step must be a non-negative safe integer', 'INVALID_ARGUMENT');
+    }
+    if (!Number.isSafeInteger(args.end_step) || args.end_step < 0) {
+      throw makeCodedError('end_step must be a non-negative safe integer', 'INVALID_ARGUMENT');
+    }
+    if (args.start_step > args.end_step) {
+      throw makeCodedError('start_step must be <= end_step', 'INVALID_ARGUMENT');
+    }
+
+    return readTranscriptSteps(
+      conversationId,
+      args.start_step,
+      args.end_step,
+      { max_chars: maxChars },
+      opts,
+    );
+  }
+
+  if (!Number.isSafeInteger(args.around_step) || args.around_step < 0) {
+    throw makeCodedError('around_step must be a non-negative safe integer', 'INVALID_ARGUMENT');
+  }
+
+  const windowSize = args.window === undefined ? 2 : args.window;
+  if (!Number.isSafeInteger(windowSize) || windowSize < 0 || windowSize > 10) {
+    throw makeCodedError('window must be an integer between 0 and 10', 'INVALID_ARGUMENT');
+  }
+  if (!Number.isSafeInteger(args.around_step + windowSize)) {
+    throw makeCodedError('around_step + window exceeds MAX_SAFE_INTEGER', 'INVALID_ARGUMENT');
   }
 
   return readTranscriptSteps(
     conversationId,
-    args.start_step,
-    args.end_step,
-    { max_chars: maxChars },
-    opts
+    null,
+    null,
+    { around_step: args.around_step, window: windowSize, max_chars: maxChars },
+    opts,
   );
 }
 
@@ -579,28 +869,67 @@ function validateAndRunTimeline(args, opts) {
 
   const kind = args.kind === undefined ? 'all' : args.kind;
   if (typeof kind !== 'string' || !VALID_TIMELINE_KINDS.has(kind)) {
-    throw new Error(`kind must be one of: ${Array.from(VALID_TIMELINE_KINDS).join(', ')}`);
+    throw makeCodedError(
+      `kind must be one of: ${Array.from(VALID_TIMELINE_KINDS).join(', ')}`,
+      'INVALID_ARGUMENT',
+    );
   }
 
   const limit = args.limit === undefined ? 20 : args.limit;
   if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
-    throw new Error('limit must be an integer between 1 and 50');
+    throw makeCodedError('limit must be an integer between 1 and 50', 'INVALID_ARGUMENT');
   }
 
-  return getTranscriptTimeline(conversationId, { kind, limit }, opts);
+  if (args.include_system !== undefined && typeof args.include_system !== 'boolean') {
+    throw makeCodedError('include_system must be a boolean', 'INVALID_ARGUMENT');
+  }
+  const includeSystem = args.include_system === undefined ? false : args.include_system;
+
+  return getTranscriptTimeline(conversationId, { kind, limit, include_system: includeSystem }, opts);
+}
+
+function validateAndRunListSessions(args, opts) {
+  assertAllowedKeys(args, ALLOWED_KEYS.transcript_list_sessions);
+
+  const limit = args.limit === undefined ? 10 : args.limit;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 30) {
+    throw makeCodedError('limit must be an integer between 1 and 30', 'INVALID_ARGUMENT');
+  }
+
+  if (args.query !== undefined) {
+    validateFilterString(args.query, 'query', MAX_FILTER_STRING_CHARS);
+  }
+  if (args.workspace !== undefined) {
+    validateFilterString(args.workspace, 'workspace', MAX_FILTER_STRING_CHARS);
+  }
+
+  if (args.include_empty !== undefined && typeof args.include_empty !== 'boolean') {
+    throw makeCodedError('include_empty must be a boolean', 'INVALID_ARGUMENT');
+  }
+  const includeEmpty = args.include_empty === undefined ? false : args.include_empty;
+
+  return listRecentSessions(
+    {
+      limit,
+      ...(args.query !== undefined ? { query: args.query } : {}),
+      ...(args.workspace !== undefined ? { workspace: args.workspace } : {}),
+      include_empty: includeEmpty,
+    },
+    opts,
+  );
 }
 
 /**
- * Validate arguments, execute one of the 3 read-only transcript tools, and
+ * Validate arguments, execute one of the 4 read-only transcript tools, and
  * enforce the hard <= 4096 UTF-8 bytes response budget.
  */
 export function executeToolCall(name, rawArgs, opts = {}) {
   try {
     if (typeof name !== 'string' || name.length === 0) {
-      throw new Error('Tool name must be a non-empty string');
+      throw makeCodedError('Tool name must be a non-empty string', 'INVALID_ARGUMENT');
     }
     if (!isPlainObject(rawArgs)) {
-      throw new Error('Tool arguments must be a plain JSON object');
+      throw makeCodedError('Tool arguments must be a plain JSON object', 'INVALID_ARGUMENT');
     }
 
     let result;
@@ -614,8 +943,11 @@ export function executeToolCall(name, rawArgs, opts = {}) {
       case 'transcript_timeline':
         result = validateAndRunTimeline(rawArgs, opts);
         break;
+      case 'transcript_list_sessions':
+        result = validateAndRunListSessions(rawArgs, opts);
+        break;
       default:
-        throw new Error(`Unknown tool: ${sanitizeEcho(name, 64)}`);
+        throw makeCodedError(`Unknown tool: ${sanitizeEcho(name, 64)}`, 'UNKNOWN_TOOL');
     }
 
     const fitted = fitPayloadToByteLimit(result, MAX_RESPONSE_BYTES);
