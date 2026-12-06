@@ -24,7 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Upgraded `fitPayloadToByteLimit()` with snapshot-based binary search (`binarySearchTextMaxLen`), reclaiming remaining bytes after Phase 5 item slicing and preserving primary `workspaces` on `sessions`.
   - Enhanced `buildRelaxedQueryPlan()` to flatten multi-unit `OR` queries as well as single-branch queries, deduplicate case-insensitively across outer punctuation, filter common EN/CJK stopwords when non-stopword units remain, and propagate `branches_truncated: true` when relaxed branches exceed 8.
 - **Release Alignment (`package.json`, `plugin.json`, `src/mcp-server.mjs`, `scripts/install.mjs`, `.github/workflows/ci.yml`, docs)**:
-  - Bumped version to `1.2.0`, probed `content='', contentless_delete=1` in `scripts/install.mjs`, added `src/cache-gc.mjs` + Node `22.13.0` floor job in CI, and updated `README.md`, `README_EN.md`, and `SECURITY.md`.
+  - Bumped version to `1.2.0`, raised minimum `engines.node` and CI floor to `>=22.16.0` (the first Node.js 22 release compiling `SQLITE_ENABLE_FTS5` into built-in `node:sqlite`), probed `content='', contentless_delete=1` in `scripts/install.mjs`, added `src/cache-gc.mjs` + `22.16.0` CI coverage, and updated `README.md`, `README_EN.md`, and `SECURITY.md`.
 
 ## [1.1.0] - 2026-12-06
 

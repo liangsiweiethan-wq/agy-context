@@ -43,7 +43,7 @@
    - `executeToolCall()` enforces a hard `<= 4096` UTF-8 byte ceiling (`MAX_RESPONSE_BYTES = 4096`) on `content[0].text` for every tool output and error response (trimming texts, `files`, `workspaces`, and `expanded_terms` before slicing items, never producing invalid JSON), and `transcript_read_steps` caps reads at `50` steps per call (`next_step` pagination).
 
 5. **Zero External Dependencies & Safe Code Hygiene**
-   - Zero third-party npm packages (`dependencies` and `devDependencies` are empty); relies solely on Node.js `>= 22.13.0` standard library modules including unflagged built-in `node:sqlite` (`DatabaseSync` with FTS5) and `node:worker_threads`.
+   - Zero third-party npm packages (`dependencies` and `devDependencies` are empty); relies solely on Node.js `>= 22.16.0` standard library modules including unflagged built-in `node:sqlite` (`DatabaseSync` with FTS5) and `node:worker_threads`.
    - Zero dynamic code execution (`eval`, `new Function`) and zero child-process shell invocations in runtime code (`src/`).
 
 ---

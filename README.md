@@ -107,7 +107,7 @@
 
 ### 运行前置条件
 
-1. **Node.js ≥ 22.13.0**（原生免参数使用内置 `node:sqlite` 的 `DatabaseSync` 与 FTS5，**零第三方 npm 依赖**）。
+1. **Node.js ≥ 22.16.0**（原生免参数使用内置 `node:sqlite` 的 `DatabaseSync` 与 FTS5，**零第三方 npm 依赖**）。
 2. 本地存在 Antigravity 会话日志目录（默认 `~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/`）。
 
 ### 本地读写路径清单（全平台）
@@ -146,7 +146,7 @@ cd agy-transcript-search
 node scripts/install.mjs
 ```
 
-安装脚本会校验 Node.js ≥ 22.13.0 及 `node:sqlite` FTS5 可用性，先在临时暂存目录校验 `plugin.json`、`mcp_config.json`（含全部 4 个 `eager: true` 工具）与全部运行时模块，再在交换前后复核目标所有权并原子替换 `~/.gemini/config/plugins/agy-transcript-search/`（替换后验证通过才清理备份，失败自动回滚并跳过 `.git/`、`.github/`、`test/`、`scripts/`、`node_modules/` 与符号链接，拒绝 `.jsonl`/`.sqlite*`/`.db` 产物）。支持 `--target-dir <dir>` 或 `npm run install-plugin`。
+安装脚本会校验 Node.js ≥ 22.16.0 及 `node:sqlite` FTS5 可用性，先在临时暂存目录校验 `plugin.json`、`mcp_config.json`（含全部 4 个 `eager: true` 工具）与全部运行时模块，再在交换前后复核目标所有权并原子替换 `~/.gemini/config/plugins/agy-transcript-search/`（替换后验证通过才清理备份，失败自动回滚并跳过 `.git/`、`.github/`、`test/`、`scripts/`、`node_modules/` 与符号链接，拒绝 `.jsonl`/`.sqlite*`/`.db` 产物）。支持 `--target-dir <dir>` 或 `npm run install-plugin`。
 
 ### 开发与自检命令
 

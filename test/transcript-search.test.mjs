@@ -1148,16 +1148,16 @@ describe('9. Path Resolution & POSIX File Permissions', () => {
 // 10. Install, Uninstall (--purge-data), and Privacy Scan
 // ============================================================================
 describe('10. Packaging Scripts (install, uninstall, privacy-scan)', () => {
-  it('checkNodeEnvironment succeeds on current Node >= 22.13.0 with FTS5 and rejects legacy versions', () => {
+  it('checkNodeEnvironment succeeds on current Node >= 22.16.0 with FTS5 and rejects legacy versions', () => {
     const ok = checkNodeEnvironment();
     assert.equal(ok.ok, true);
     assert.equal(ok.fts5Supported, true);
     assert.deepEqual(ok.errors, []);
 
-    for (const legacyVer of ['22.12.0', '22.4.0']) {
+    for (const legacyVer of ['22.15.0', '22.13.0', '22.4.0']) {
       const old = checkNodeEnvironment({ versions: { node: legacyVer } });
       assert.equal(old.ok, false);
-      assert.ok(old.errors.some(e => e.includes('22.13.0')), `Expected 22.13.0 message for ${legacyVer}`);
+      assert.ok(old.errors.some(e => e.includes('22.16.0')), `Expected 22.16.0 message for ${legacyVer}`);
     }
   });
 
