@@ -26,7 +26,7 @@
   - **Stage 1 (`exact`)**：精确多分支 FTS5 检索。
   - **Stage 2 (`expanded`)**：仅当 Stage 1 返回 0 命中时触发，基于内置 116 组双向中英文工程/运维/MCP/Antigravity 同义词簇（单簇最多 4 词、总计不超过 24 个子句，如 `压缩 ↔ compact/compaction`、`报错 ↔ error/exception/failure`、`限流 ↔ 429/rate-limit`、`回水 ↔ rehydrate`）自动扩展并二次校验 ≥ 3 字 CJK 同义词组（返回 `match_mode: "expanded"` 与 `expanded_terms`）。
   - **Stage 3 (`relaxed`)**：仅当 Stage 1 与 Stage 2 均 0 命中时触发，支持将单分支或多分支中的多词组合拆解并过滤常见中英文虚词/停用词（如 `the`/`of`/`的`/`在`/`和`），放宽为最多 8 个去重单元的 `OR` 检索（命中时返回 `match_mode: "relaxed"`；若全部阶段均 0 命中则返回 `match_mode: "exact"`）。
-- **双层 ReDoS 安全正则检索（`mode: "regex"`）**：第一层通过线性静态 AST/栈扫描校验正则（限制长度 `<= 200`、禁止反向引用 `\1`/`\k<...>`、环视 `(?=...)`/`(?<=...)`、外层重复次数 `max > 1` 的嵌套量词与带量词分支如 `(a+)+`/`(a|b)+`、未间隔固定原子（`min === max >= 1`）的相邻可变长量词、`> 8` 个可变长量词、`> 4` 个无界量词及超大重复次数 `{n,m}`，编译为 `'iu'` 并对非法模式抛出 `INVALID_REGEX`）；第二层将正则批处理（每批 `25` 步）卸载到独立 `node:worker_threads`（`src/regex-worker.mjs`）并行冷启动并以 `SharedArrayBuffer`/`Atomics.wait()` 同步等待，预算按热 Worker 单会话 `250 ms` / 跨会话 `600 ms`（进程内首次冷启动设 `750 ms` / `1000 ms` 上限）分配——Worker 内正则匹配超时立即 `worker.terminate()` 硬抢占中止回溯并返回 `partial: true`，防止正则回溯卡死主 stdio 事件循环；前置/穿插的同步 SQLite 查询与增量断点提交则配合协作式超时校验（`busy_timeout` 钳制至 `0 ms` 级并预留约 `50 ms` 提交窗口）。
+- **双层 ReDoS 安全正则检索（`mode: "regex"`）**：第一层通过线性静态 AST/栈扫描校验正则（限制长度 `<= 200`、禁止反向引用 `\1`/`\k<...>`、环视 `(?=...)`/`(?<=...)`、外层重复次数 `max > 1` 的嵌套量词与带量词分支如 `(a+)+`/`(a|b)+`、未间隔固定原子（`min === max >= 1`）的相邻可变长量词、`> 8` 个可变长量词、`> 4` 个无界量词及超大重复次数 `{n,m}`，编译为 `'iu'` 并对非法模式抛出 `INVALID_REGEX`）；第二层将正则批处理（每批 `25` 步）卸载到独立 `node:worker_threads`（`src/regex-worker.mjs`）并行冷启动并以 `SharedArrayBuffer`/`Atomics.wait()` 同步等待，预算按热 Worker 单会话 `250 ms` / 跨会话 `600 ms`（进程内首次冷启动设 `1500 ms` / `2000 ms` 上限）分配——Worker 内正则匹配超时立即 `worker.terminate()` 硬抢占中止回溯并返回 `partial: true`，防止正则回溯卡死主 stdio 事件循环；前置/穿插的同步 SQLite 查询与增量断点提交则配合协作式超时校验（`busy_timeout` 钳制至 `0 ms` 级并预留约 `50 ms` 提交窗口）。
 - **三种排序模式（`sort`）**：
   - `hybrid`（默认）：综合 BM25 相关性（60%）、步骤近因度（32%）、高信号角色加权（`USER_INPUT` / `PLANNER_RESPONSE` +0.12，`ERROR_MESSAGE` +0.08）以及跨分支/跨会话近因权重。
   - `recent`：按最新步骤（跨会话时结合会话最近更新时间）倒序返回。
@@ -58,7 +58,7 @@
 
 ### 2. `transcript_search`
 
-在指定会话中检索（传入合法 `conversation_id`），或传入哨兵值 `"*"` 在最近多个会话中执行**跨会话检索**（全局严格执行 Stage 1 → Stage 2 → Stage 3，冷启动且 `> 25 MiB` 的超大未缓存文件自动跳过并计入 `skipped_large`，总限时 FTS `3000 ms` / Regex 热态 `600 ms`、首次冷启动 `1000 ms`）。
+在指定会话中检索（传入合法 `conversation_id`），或传入哨兵值 `"*"` 在最近多个会话中执行**跨会话检索**（全局严格执行 Stage 1 → Stage 2 → Stage 3，冷启动且 `> 25 MiB` 的超大未缓存文件自动跳过并计入 `skipped_large`，总限时 FTS `3000 ms` / Regex 热态 `600 ms`、首次冷启动 `2000 ms`）。
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
