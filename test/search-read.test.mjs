@@ -623,7 +623,7 @@ describe('search, tokenizer, regex preemption, batch read & timeline contracts',
         content: i === 1999 ? 'ROW_CAP_NEEDLE_OK' : `row ${i}`,
       })),
     );
-    const res2000 = await searchTranscripts({ conversation_id: cidRowsOk, mode: 'regex', query: 'ROW_CAP_NEEDLE_OK' }, envOpts);
+    const res2000 = await searchTranscripts({ conversation_id: cidRowsOk, mode: 'regex', query: 'ROW_CAP_NEEDLE_OK', deadline_ms: 10_000 }, envOpts);
     assert.equal(res2000.partial, false);
     assert.equal(res2000.hits.length, 1);
 
@@ -639,7 +639,7 @@ describe('search, tokenizer, regex preemption, batch read & timeline contracts',
         content: `row ${i} needle_${i}`,
       })),
     );
-    const res2005 = await searchTranscripts({ conversation_id: cidRowsCap, mode: 'regex', query: 'needle_\\d+' }, envOpts);
+    const res2005 = await searchTranscripts({ conversation_id: cidRowsCap, mode: 'regex', query: 'needle_\\d+', deadline_ms: 10_000 }, envOpts);
     assert.equal(res2005.partial, true);
 
     // 2. 135 rows * 15,500 chars (~2.09M chars) exceeds MAX_REGEX_SCAN_CHARS (2,000,000) -> partial: true
@@ -655,7 +655,7 @@ describe('search, tokenizer, regex preemption, batch read & timeline contracts',
         content: `CHAR_NEEDLE_${i} ` + 'Z'.repeat(15_500),
       })),
     );
-    const resCharsCap = await searchTranscripts({ conversation_id: cidCharsCap, mode: 'regex', query: 'CHAR_NEEDLE_\\d+' }, envOpts);
+    const resCharsCap = await searchTranscripts({ conversation_id: cidCharsCap, mode: 'regex', query: 'CHAR_NEEDLE_\\d+', deadline_ms: 10_000 }, envOpts);
     assert.equal(resCharsCap.partial, true);
 
     // 3. R5 oversized first row (>2,000,000 chars with embedded \0) returns partial: true with 0 matches (no first-row exemption) and NUL-safe chars
@@ -682,7 +682,7 @@ describe('search, tokenizer, regex preemption, batch read & timeline contracts',
       closeDbQuietly(db);
     }
 
-    const giantRegexRes = await searchTranscripts({ conversation_id: nulStepCid, mode: 'regex', query: 'GIANT_NEEDLE' }, envOpts);
+    const giantRegexRes = await searchTranscripts({ conversation_id: nulStepCid, mode: 'regex', query: 'GIANT_NEEDLE', deadline_ms: 10_000 }, envOpts);
     assert.equal(giantRegexRes.partial, true);
     assert.equal(giantRegexRes.hits.length, 0);
 

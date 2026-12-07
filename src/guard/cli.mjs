@@ -237,9 +237,17 @@ function isDirectMain() {
   }
 }
 
+async function readStdinUtf8() {
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 if (isDirectMain()) {
   try {
-    const rawIn = fs.readFileSync(0, 'utf8');
+    const rawIn = await readStdinUtf8();
     const out = runGuardHook(rawIn, process.env);
     process.stdout.write(`${JSON.stringify(out)}\n`);
   } catch {

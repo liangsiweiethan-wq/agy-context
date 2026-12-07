@@ -750,8 +750,8 @@ describe('guard hook Wave 2 hardening contracts', () => {
     const out2 = JSON.parse(res2.stdout.trim());
     const winners = [out1, out2].filter((o) => Array.isArray(o.injectSteps) && o.injectSteps.length === 1);
     const losers = [out1, out2].filter((o) => Object.keys(o).length === 0);
-    assert.equal(winners.length, 1);
-    assert.equal(losers.length, 1);
+    assert.equal(winners.length, 1, `unexpected race outcome: ${JSON.stringify({ out1, out2, err1: res1.stderr, err2: res2.stderr })}`);
+    assert.equal(losers.length, 1, `unexpected race losers: ${JSON.stringify({ out1, out2, err1: res1.stderr, err2: res2.stderr })}`);
     assertNoMetadata(winners[0]);
     assert.equal(readPersistedGuardState(dataDir, 'cid-race-cli')?.last_checkpoint, 1);
   });

@@ -7,7 +7,7 @@ import { decodeSqlText, sqlNulSafeText } from '../core/sqlite.mjs';
 import { resolveSemanticConfig } from '../semantic/provider.mjs';
 import { searchSemanticCandidates } from '../semantic/vector.mjs';
 import { appendCommonSqlFilters, buildSearchCandidate, fuseWithRrf, makeRegexSnippet, makeSnippet, rankCandidates } from './rank.mjs';
-import { compileSafeRegex, isRegexWorkerReady, runRegexScanOffThread, startRegexWorkerEarly } from './regex-guard.mjs';
+import { compileSafeRegex, runRegexScanOffThread, startRegexWorkerEarly } from './regex-guard.mjs';
 import { buildExpandedQueryPlan, buildRelaxedQueryPlan, extractHighlightTerms, parseSearchQueryPlan, segmentCjkForFts } from './tokenizer.mjs';
 
 const HAS_CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u30FC\uFF70]/u;
@@ -100,7 +100,7 @@ function parseSearchParams(params, envOpts = {}) {
     assertArg(afterStep === null || beforeStep === null || afterStep <= beforeStep, 'after_step must be <= before_step');
   }
 
-  const defaultMs = mode === 'regex' ? (targetKind === 'single' ? (isRegexWorkerReady() ? 250 : 1500) : (isRegexWorkerReady() ? 600 : 2000)) : 5000;
+  const defaultMs = mode === 'regex' ? (targetKind === 'single' ? 1500 : 2000) : 5000;
   const rawDeadline = params.deadline_ms ?? params.deadlineMs ?? envOpts?.deadline_ms ?? envOpts?.deadlineMs;
   if (rawDeadline !== undefined) assertArg(typeof rawDeadline === 'number' && Number.isFinite(rawDeadline) && rawDeadline > 0, 'deadline_ms must be > 0');
   return {

@@ -98,22 +98,30 @@ export function findNonDirAncestor(targetPath) {
   }
 }
 
-function lstatStrictOrMissing(filePath, invalidCode) {
-  try { return lstatSync(filePath); } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      if (findNonDirAncestor(filePath)) throw makeCodedError(`Invalid path component (not a directory): ${filePath}`, invalidCode);
-      return null;
+function lstatStrictOrMissing(filePath, invalidCode, retryWinTransient = false) {
+  const maxTries = retryWinTransient && process.platform === 'win32' ? 10 : 1;
+  for (let attempt = 0; attempt < maxTries; attempt += 1) {
+    try { return lstatSync(filePath); } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        if (findNonDirAncestor(filePath)) throw makeCodedError(`Invalid path component (not a directory): ${filePath}`, invalidCode);
+        return null;
+      }
+      if (err && err.code === 'ENOTDIR') throw makeCodedError(`Invalid path component (not a directory): ${filePath}`, invalidCode);
+      if (attempt + 1 < maxTries && err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+        Atomics.wait(SLEEP_CELL, 0, 0, 15);
+        continue;
+      }
+      throw err;
     }
-    if (err && err.code === 'ENOTDIR') throw makeCodedError(`Invalid path component (not a directory): ${filePath}`, invalidCode);
-    throw err;
   }
+  return null;
 }
 
 /** Reject symlinks, hardlinks (nlink > 1), non-regular files, and unowned SQLite DB/sidecars. */
 export function assertDbFilesSafe(dbPath) {
   let mainExists = false;
   for (const cand of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
-    const st = lstatStrictOrMissing(cand, 'INVALID_DATA_FILE');
+    const st = lstatStrictOrMissing(cand, 'INVALID_DATA_FILE', cand !== dbPath);
     if (!st) continue;
     if (st.isSymbolicLink()) throw makeCodedError(`Refusing symlink in database path: ${cand}`, 'SYMLINK_NOT_ALLOWED');
     if (!st.isFile()) throw makeCodedError(`Database path is not a regular file: ${cand}`, 'INVALID_DATA_FILE');
@@ -331,6 +339,20 @@ export function recoverCorruptDbSafely(dbPath, verifyOpenFn, opts = {}) {
 export function applyBasePragmas(db, busyTimeoutMs = 3000, opts = {}) {
   const safeBusy = clampInt(busyTimeoutMs, 0, MAX_BUSY_TIMEOUT_MS, 3000);
   db.exec(`PRAGMA busy_timeout = ${safeBusy};`);
-  if (opts?.autoVacuumIncremental === true) db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
+  const retryUntil = Date.now() + Math.min(safeBusy, 500);
+  while (true) {
+    try {
+      if (opts?.autoVacuumIncremental === true) db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
+      const jm = String(db.prepare('PRAGMA journal_mode;').get()?.journal_mode ?? '').toLowerCase();
+      if (jm !== 'wal') db.exec('PRAGMA journal_mode = WAL;');
+      db.exec('PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
+      return;
+    } catch (err) {
+      if (isSqliteBusyOrLocked(err) && Date.now() < retryUntil) {
+        Atomics.wait(SLEEP_CELL, 0, 0, 15);
+        continue;
+      }
+      throw err;
+    }
+  }
 }
