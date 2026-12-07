@@ -1,0 +1,11 @@
+{
+  "agy-context": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node -e \"const fs=require('fs'),p=require('path'),os=require('os'),u=require('url');const r=[process.env.AGY_PLUGIN_ROOT,process.env.PLUGIN_ROOT,p.join(os.homedir(),'.gemini','config','plugins','agy-context')].filter(d=>d&&p.isAbsolute(d)).find(d=>fs.existsSync(p.join(d,'src','guard','cli.mjs')));if(r){import(u.pathToFileURL(p.resolve(r,'src','guard','cli.mjs')).href).then(m=>{try{console.log(JSON.stringify(m.runGuardHook(fs.readFileSync(0,'utf8'),process.env)))}catch{console.log('{}')}}).catch(()=>console.log('{}'))}else{console.log('{}')}\"",
+        "timeout": 5
+      }
+    ]
+  }
+}

@@ -1,12 +1,12 @@
-import { parentPort, workerData } from 'node:worker_threads';
+import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 
-if (workerData?.bootSab instanceof SharedArrayBuffer) {
+if (!isMainThread && workerData?.bootSab instanceof SharedArrayBuffer) {
   const bootCtrl = new Int32Array(workerData.bootSab);
   Atomics.store(bootCtrl, 0, 1);
   Atomics.notify(bootCtrl, 0);
 }
 
-if (parentPort) {
+if (!isMainThread && parentPort) {
   parentPort.on('message', (msg) => {
     const { sab, replyPort, pattern, items } = msg ?? {};
     const ctrl = sab instanceof SharedArrayBuffer ? new Int32Array(sab) : null;
@@ -23,9 +23,9 @@ if (parentPort) {
           const m = re.exec(item.text);
           if (m) {
             matches.push({
-              stepIndex: item.stepIndex,
+              step_index: item.step_index ?? item.stepIndex,
               index: m.index,
-              matchText: m[0],
+              match_len: m[0].length,
             });
           }
         }

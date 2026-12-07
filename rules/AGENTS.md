@@ -1,0 +1,11 @@
+# AGY Context — Transcript Search & Compaction Guidelines
+
+Use the `ctx` MCP tools (`ctx_sessions`, `ctx_search`, `ctx_read`, `ctx_timeline`) for all transcript lookup, post-compaction recovery, and cross-session recall.
+
+## Core Rules
+
+1. **Never read raw transcript files directly.** Do not call `read_file` or shell commands on `transcript.jsonl` or `transcript_full.jsonl`. Raw transcripts contain multi-megabyte XML boilerplate and harness metadata that overflow context budgets; `ctx_*` tools index incrementally in SQLite, denoise user prompts, and keep every serialized tool payload (`content[0].text`) within 4096 UTF-8 bytes (while error echoes allowlist safe identifiers / redact host paths into `[redacted]` / `[path]`, and fork lineage recovery uses heuristic `heuristic pre-branch` matching without a verified parent-ID index).
+2. **Batch scattered step reads in ONE `ctx_read` call.** When you need multiple non-adjacent steps or windows, pass `ranges: [{ start_step, end_step }, ...]` or `steps: [12, 45, 78]` in a single `ctx_read` call instead of firing serial `around_step` requests. Keep `clean_user: true` (default) unless inspecting raw XML wrappers.
+3. **Batch known sessions in ONE `ctx_search` call.** When searching across several known conversations (such as forked ancestors or related Desktop/CLI sessions), pass `conversation_ids: ["id-1", "id-2", ...]` in one `ctx_search` call instead of repeating single-session calls.
+4. **Exclude the active session during wildcard searches.** Whenever you call `ctx_search` with `conversation_id: "*"`, set `exclude_conversation_id` to the current conversation ID (when seeking prior work) and filter by `workspace` or `source` (`"desktop"` / `"cli"`) to avoid self-matches and noisy scans.
+5. **Act on `Multi-Compaction Alert`.** If the `PreInvocation` context-guard injection reports a `Multi-Compaction Alert` (two or more compactions in the same conversation), treat the summary trajectory as degraded: proactively recommend starting a fresh conversation with a clean handoff summary once the immediate step finishes, and use `ctx_timeline` (`kind: "checkpoints" | "files" | "user"`), `ctx_search`, and `ctx_read` to verify exact details from earlier epochs instead of guessing.

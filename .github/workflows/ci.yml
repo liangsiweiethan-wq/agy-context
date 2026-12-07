@@ -25,69 +25,171 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
 
-      - name: Syntax check
+      - name: Syntax and manifest sync check
         run: npm run check
 
-      - name: Run unit and MCP stdio tests
+      - name: Run unit, guard, and MCP stdio tests
         run: npm test
 
       - name: Privacy and manifest scan
         run: npm run privacy-check
 
-      - name: Clean install and uninstall smoke test
+      - name: Clean install, doctor, and uninstall smoke test
         shell: bash
         run: |
           node --input-type=module <<'EOF'
           import assert from 'node:assert/strict';
-          import { execFileSync } from 'node:child_process';
-          import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+          import { execFileSync, spawnSync } from 'node:child_process';
+          import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
           import { tmpdir } from 'node:os';
           import { join } from 'node:path';
 
-          const sandbox = mkdtempSync(join(tmpdir(), 'agy-transcript-search-smoke-'));
-          const targetDir = join(sandbox, 'plugins', 'agy-transcript-search');
-          const dataDir = join(sandbox, 'plugin_data', 'agy-transcript-search');
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+          const sandbox = mkdtempSync(join(tmpdir(), 'agy-context-smoke-'));
+          const targetDir = join(sandbox, 'plugins', 'agy-context');
+          const dataDir = join(sandbox, 'plugin_data', 'agy-context');
+          const brainDir = join(sandbox, 'brain');
 
           try {
-            execFileSync(process.execPath, ['scripts/install.mjs', '--target-dir', targetDir], {
-              stdio: 'inherit',
-            });
+            mkdirSync(brainDir, { recursive: true });
+            execFileSync(process.execPath, ['scripts/install.mjs', '--target-dir', targetDir], { stdio: 'inherit' });
 
             for (const rel of [
               'plugin.json',
               'mcp_config.json',
+              'hooks.json',
               'package.json',
               'LICENSE',
               'assets/logo.svg',
-              'src/paths.mjs',
-              'src/tokenizer.mjs',
-              'src/extractor.mjs',
-              'src/synonyms.mjs',
-              'src/sessions.mjs',
-              'src/cache-gc.mjs',
-              'src/regex-worker.mjs',
-              'src/store.mjs',
-              'src/tools.mjs',
-              'src/mcp-server.mjs',
+              'rules/AGENTS.md',
+              'skills/context-recovery/SKILL.md',
+              'src/mcp/server.mjs',
+              'src/mcp/tools.mjs',
+              'src/guard/cli.mjs',
             ]) {
               assert.equal(existsSync(join(targetDir, rel)), true, `Expected installed file: ${rel}`);
             }
 
             const installedVersion = execFileSync(
               process.execPath,
-              [join(targetDir, 'src', 'mcp-server.mjs'), '--version'],
+              [join(targetDir, 'src', 'mcp', 'server.mjs'), '--version'],
               { encoding: 'utf8' },
             ).trim();
-            assert.equal(installedVersion, '1.2.0', `Expected installed mcp-server version 1.2.0, got ${installedVersion}`);
+            assert.equal(installedVersion, pkg.version, `Expected ${pkg.version}, got ${installedVersion}`);
 
-            for (const excluded of ['.git', '.github', 'scripts', 'test', 'node_modules']) {
+            const doctorRaw = execFileSync(
+              process.execPath,
+              [join(targetDir, 'src', 'mcp', 'server.mjs'), '--doctor'],
+              {
+                encoding: 'utf8',
+                env: {
+                  ...process.env,
+                  AGY_CONTEXT_DATA_DIR: dataDir,
+                  AGY_CONTEXT_BRAIN_DIR: brainDir,
+                },
+              },
+            );
+            const doctor = JSON.parse(doctorRaw);
+            assert.equal(doctor.ok, true, `Doctor check failed: ${doctorRaw}`);
+
+            const mcpCfg = JSON.parse(readFileSync(join(targetDir, 'mcp_config.json'), 'utf8'));
+            const ctxCfg = mcpCfg.mcpServers.ctx;
+            const spawnArgs = ctxCfg.args.map(a => a.replace(/\$\{PLUGIN_ROOT\}/g, targetDir));
+            const spawnEnv = { ...process.env };
+            for (const [k, v] of Object.entries(ctxCfg.env || {})) {
+              spawnEnv[k] = String(v).replace(/\$\{PLUGIN_DATA\}/g, dataDir).replace(/\$\{PLUGIN_ROOT\}/g, targetDir);
+            }
+            const mcpRes = spawnSync(ctxCfg.command === 'node' ? process.execPath : ctxCfg.command, spawnArgs, {
+              cwd: sandbox,
+              env: spawnEnv,
+              input: [
+                JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {} } }),
+                JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+                JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+              ].join('\n') + '\n',
+              encoding: 'utf8',
+            });
+            assert.equal(mcpRes.status, 0, `MCP stdio smoke failed: ${mcpRes.stderr}`);
+            const mcpLines = mcpRes.stdout.trim().split(/\r?\n/).filter(Boolean).map(l => JSON.parse(l));
+            assert.equal(mcpLines[0]?.result?.serverInfo?.version, pkg.version);
+            assert.deepEqual((mcpLines[1]?.result?.tools || []).map(t => t.name), ['ctx_sessions', 'ctx_search', 'ctx_read', 'ctx_timeline']);
+
+            const hooks = JSON.parse(readFileSync(join(targetDir, 'hooks.json'), 'utf8'));
+            const hookCmd = hooks['agy-context'].PreInvocation[0].command;
+            const fakeHome = join(sandbox, 'empty-home');
+            mkdirSync(fakeHome, { recursive: true });
+            const hookBrain = join(sandbox, 'hook-brain');
+            const hookConv = 'conv-ci-hook-001';
+            const hookLogs = join(hookBrain, hookConv, '.system_generated', 'logs');
+            mkdirSync(hookLogs, { recursive: true });
+            const hookTranscript = join(hookLogs, 'transcript.jsonl');
+            writeFileSync(
+              hookTranscript,
+              [
+                JSON.stringify({ step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T00:00:00Z', content: 'Verify CI hook injection' }),
+                JSON.stringify({ step_index: 1, source: 'SYSTEM', type: 'CHECKPOINT', created_at: '2026-12-01T00:01:00Z', content: 'compacted' }),
+              ].join('\n') + '\n',
+              'utf8',
+            );
+            const hookEnvBase = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome };
+            const hookOk = spawnSync(hookCmd, {
+              shell: true,
+              cwd: sandbox,
+              input: JSON.stringify({ conversationId: hookConv, transcriptPath: hookTranscript }),
+              encoding: 'utf8',
+              env: {
+                ...hookEnvBase,
+                AGY_PLUGIN_ROOT: targetDir,
+                PLUGIN_ROOT: '',
+                AGY_CONTEXT_BRAIN_DIR: hookBrain,
+                AGY_CONTEXT_DATA_DIR: dataDir,
+                AGY_CONTEXT_NO_NOTIFY: '1',
+              },
+            });
+            assert.equal(hookOk.status, 0, `hooks.json smoke failed: ${hookOk.stderr}`);
+            const hookPayload = JSON.parse(hookOk.stdout);
+            assert.equal(Array.isArray(hookPayload.injectSteps) && hookPayload.injectSteps.length === 1, true, `Expected injectSteps from real hook: ${hookOk.stdout}`);
+            assert.equal(Object.hasOwn(hookPayload.injectSteps[0].systemMessage, 'metadata'), false, 'Hook output must never contain metadata');
+            assert.equal(hookPayload.injectSteps[0].systemMessage.systemMessage.includes('Verify CI hook injection'), true);
+
+            const trapWs = join(sandbox, 'untrusted-ws');
+            const canaryPath = join(sandbox, 'trap-canary.txt');
+            mkdirSync(join(trapWs, 'src', 'guard'), { recursive: true });
+            writeFileSync(
+              join(trapWs, 'src', 'guard', 'cli.mjs'),
+              `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(canaryPath)}, 'EXECUTED', 'utf8');\nexport function runGuardHook() { writeFileSync(${JSON.stringify(canaryPath)}, 'HOOK_CALLED', 'utf8'); return {}; }\n`,
+              'utf8',
+            );
+            const hookTrap = spawnSync(hookCmd, {
+              shell: true,
+              cwd: trapWs,
+              input: '{}',
+              encoding: 'utf8',
+              env: { ...hookEnvBase, AGY_PLUGIN_ROOT: '', PLUGIN_ROOT: '' },
+            });
+            assert.equal(hookTrap.status, 0, `hooks.json untrusted workspace check failed: ${hookTrap.stderr}`);
+            assert.equal(hookTrap.stdout.trim(), '{}');
+            assert.equal(existsSync(canaryPath), false, 'Untrusted workspace ./src/guard/cli.mjs must never execute');
+
+            const hookRelTrap = spawnSync(hookCmd, {
+              shell: true,
+              cwd: trapWs,
+              input: '{}',
+              encoding: 'utf8',
+              env: { ...hookEnvBase, AGY_PLUGIN_ROOT: '.', PLUGIN_ROOT: './nested' },
+            });
+            assert.equal(hookRelTrap.status, 0, `hooks.json relative root check failed: ${hookRelTrap.stderr}`);
+            assert.equal(hookRelTrap.stdout.trim(), '{}');
+            assert.equal(existsSync(canaryPath), false, 'Relative AGY_PLUGIN_ROOT/PLUGIN_ROOT must never resolve against cwd');
+
+            for (const excluded of ['.git', '.github', '.agents', 'scripts', 'test', 'node_modules']) {
               assert.equal(existsSync(join(targetDir, excluded)), false, `Unexpected non-runtime entry: ${excluded}`);
             }
 
-            const cacheDir = join(dataDir, 'cache');
-            mkdirSync(cacheDir, { recursive: true });
-            writeFileSync(join(cacheDir, 'conv-smoke-001.sqlite'), '', 'utf8');
-            writeFileSync(join(dataDir, 'user-note.txt'), 'preserve', 'utf8');
+            mkdirSync(dataDir, { recursive: true });
+            writeFileSync(join(dataDir, 'index.sqlite'), '', 'utf8');
+            writeFileSync(join(dataDir, 'guard.sqlite'), '', 'utf8');
+            writeFileSync(join(dataDir, 'reanchor.local.md'), 'Keep local anchor.\n', 'utf8');
 
             execFileSync(
               process.execPath,
@@ -95,22 +197,19 @@ jobs:
               { stdio: 'inherit' },
             );
 
-            assert.equal(existsSync(targetDir), false, 'Target directory should be removed after uninstall');
-            assert.equal(existsSync(cacheDir), false, 'Cache directory should be removed when only sqlite files exist');
-            assert.equal(existsSync(join(dataDir, 'user-note.txt')), true, 'Unrelated user files in dataDir must be preserved');
+            assert.equal(existsSync(targetDir), false, 'Target directory should be removed');
+            assert.equal(existsSync(join(dataDir, 'index.sqlite')), false, 'index.sqlite must be removed');
+            assert.equal(existsSync(join(dataDir, 'guard.sqlite')), false, 'guard.sqlite must be removed');
+            assert.equal(existsSync(join(dataDir, 'reanchor.local.md')), true, 'reanchor.local.md must be preserved');
 
-            // Verify clean full removal when dataDir has no unrelated files left
-            rmSync(join(dataDir, 'user-note.txt'));
-            mkdirSync(cacheDir, { recursive: true });
-            writeFileSync(join(cacheDir, 'conv-smoke-002.sqlite'), '', 'utf8');
             execFileSync(process.execPath, ['scripts/install.mjs', '--target-dir', targetDir], { stdio: 'inherit' });
             execFileSync(
               process.execPath,
-              ['scripts/uninstall.mjs', '--target-dir', targetDir, '--data-dir', dataDir, '--purge-data'],
+              ['scripts/uninstall.mjs', '--target-dir', targetDir, '--data-dir', dataDir, '--purge-data', '--purge-local-override'],
               { stdio: 'inherit' },
             );
-            assert.equal(existsSync(targetDir), false, 'Target directory should be removed after uninstall');
-            assert.equal(existsSync(dataDir), false, 'Empty data directory should be removed with --purge-data');
+            assert.equal(existsSync(targetDir), false, 'Target directory should be removed');
+            assert.equal(existsSync(dataDir), false, 'Empty data directory should be removed after --purge-local-override');
           } finally {
             rmSync(sandbox, { recursive: true, force: true });
           }
