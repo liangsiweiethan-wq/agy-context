@@ -4,32 +4,16 @@ import {
   closeSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
   statSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import {
-  DISPLAY_NAME,
-  MAX_RESPONSE_BYTES,
-  MCP_SERVER_NAME,
-  PACKAGE_VERSION,
-  PLUGIN_ID,
-  SCHEMA_VERSION,
-  VALID_SOURCES,
-  resolveRuntimeConfig,
-} from '../src/core/config.mjs';
+import { PLUGIN_ID } from '../src/core/config.mjs';
 import {
   CONVERSATION_ID_RE,
   assertDataOutsideBrainDirs,
-  collectCandidateBrainRoots,
   ensurePrivateDataDir,
   openTranscriptFileSafe,
   openTranscriptReadOnly,
@@ -42,105 +26,18 @@ import {
   validateConversationId,
 } from '../src/core/paths.mjs';
 import { closeDbQuietly, openIndexDb } from '../src/index/db.mjs';
+import { makeSandbox, trySymlink, writeTranscriptFile } from './helpers/sandbox.mjs';
 
-function makeSandbox(t, prefix = 'agy-ctx-paths-') {
-  const root = mkdtempSync(join(tmpdir(), prefix));
-  const brainDir = join(root, 'brain');
-  const dataDir = join(root, 'plugin_data');
-  mkdirSync(brainDir, { recursive: true });
-  mkdirSync(dataDir, { recursive: true });
-  t.after(() => {
-    rmSync(root, { recursive: true, force: true });
-  });
-  return { root, brainDir, dataDir };
-}
-
-function writeLog(brainRoot, convId, filename, lines) {
-  const logsDir = join(brainRoot, convId, '.system_generated', 'logs');
-  mkdirSync(logsDir, { recursive: true });
-  const filePath = join(logsDir, filename);
-  const body = Array.isArray(lines) ? `${lines.map(r => JSON.stringify(r)).join('\n')}\n` : lines;
-  writeFileSync(filePath, body, 'utf8');
-  return filePath;
-}
-
-function trySymlink(target, linkPath, type) {
-  try {
-    symlinkSync(target, linkPath, type);
-    return true;
-  } catch (err) {
-    if (process.platform === 'win32' && err && (err.code === 'EPERM' || err.code === 'EACCES')) {
-      return false;
-    }
-    throw err;
-  }
-}
-
-describe('paths & config contracts', () => {
-  it('exposes unified v2 config constants, VALID_SOURCES, and fails explicitly if package.json is missing/invalid', async (t) => {
-    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(PLUGIN_ID, 'agy-context');
-    assert.equal(DISPLAY_NAME, 'AGY Context');
-    assert.equal(MCP_SERVER_NAME, 'ctx');
-    assert.equal(SCHEMA_VERSION, '2');
-    assert.equal(MAX_RESPONSE_BYTES, 4096);
-    assert.equal(PACKAGE_VERSION, pkg.version);
-    assert.deepEqual([...VALID_SOURCES].sort(), ['all', 'cli', 'desktop']);
-
-    const cfg = resolveRuntimeConfig({
-      env: {
-        AGY_CONTEXT_CACHE_MAX_MB: '0',
-        AGY_CONTEXT_NO_NOTIFY: '1',
-      },
-    });
-    assert.equal(typeof cfg, 'object');
-
-    // Missing or invalid package.json must fail explicitly instead of falling back silently
-    const sandbox = makeSandbox(t, 'agy-ctx-pkgmeta-');
-    const nestedSrcCore = join(sandbox.root, 'pkg-test', 'src', 'core');
-    mkdirSync(nestedSrcCore, { recursive: true });
-    const copiedConfig = join(nestedSrcCore, 'config.mjs');
-    writeFileSync(copiedConfig, readFileSync(fileURLToPath(new URL('../src/core/config.mjs', import.meta.url)), 'utf8'), 'utf8');
-
-    await assert.rejects(
-      () => import(`${pathToFileURL(copiedConfig).href}?case=missing`),
-      err => err && err.code === 'PACKAGE_METADATA_MISSING',
-    );
-    writeFileSync(join(sandbox.root, 'pkg-test', 'package.json'), '{not-json', 'utf8');
-    await assert.rejects(
-      () => import(`${pathToFileURL(copiedConfig).href}?case=invalid`),
-      err => err && err.code === 'PACKAGE_METADATA_INVALID',
-    );
-  });
-
+describe('paths containment & permission contracts', () => {
   it('validates conversation_id strictly against traversal, reserved names, and unsafe characters', () => {
     assert.equal(CONVERSATION_ID_RE.test('conv-test-001'), true);
     assert.equal(validateConversationId('conv_01.valid-id'), 'conv_01.valid-id');
 
     const invalidIds = [
-      '*',
-      '../etc',
-      'a/b',
-      'a\\b',
-      '..',
-      '%2e%2e',
-      '.hidden',
-      'abc.',
-      'CON',
-      'NUL',
-      'PRN',
-      'AUX',
-      'COM1',
-      'LPT1.txt',
-      'conv\0id',
-      'conv:1',
-      '',
-      '   ',
-      'conv with space',
-      'a'.repeat(129),
-      123,
-      null,
-      undefined,
+      '*', '../etc', 'a/b', 'a\\b', '..', '%2e%2e', '.hidden', 'abc.',
+      'CON', 'NUL', 'PRN', 'AUX', 'COM1', 'LPT1.txt',
+      'conv\0id', 'conv:1', '', '   ', 'conv with space', 'a'.repeat(129),
+      123, null, undefined,
     ];
     for (const bad of invalidIds) {
       assert.throws(
@@ -152,7 +49,7 @@ describe('paths & config contracts', () => {
   });
 
   it('resolves desktop+cli dual brain roots and isolated data/db/reanchor paths', (t) => {
-    const { root } = makeSandbox(t);
+    const { root } = makeSandbox(t, 'agy-ctx-paths-');
     const customHome = join(root, 'home');
     const explicitData = join(root, 'explicit-data');
     const pluginDataEnv = join(root, 'plugin-data-env');
@@ -215,7 +112,7 @@ describe('paths & config contracts', () => {
   });
 
   it('prefers desktop over cli and transcript_full.jsonl over transcript.jsonl while supporting source filters', (t) => {
-    const { root } = makeSandbox(t);
+    const { root } = makeSandbox(t, 'agy-ctx-paths-');
     const desktopRoot = join(root, 'desktop-brain');
     const cliRoot = join(root, 'cli-brain');
     mkdirSync(desktopRoot, { recursive: true });
@@ -226,16 +123,16 @@ describe('paths & config contracts', () => {
       { kind: 'cli', dir: cliRoot },
     ];
 
-    writeLog(desktopRoot, 'dual-conv', 'transcript.jsonl', [
+    writeTranscriptFile(desktopRoot, 'dual-conv', 'transcript.jsonl', [
       { step_index: 0, source: 'USER', type: 'USER_INPUT', content: 'desktop compact' },
     ]);
-    writeLog(desktopRoot, 'dual-conv', 'transcript_full.jsonl', [
+    writeTranscriptFile(desktopRoot, 'dual-conv', 'transcript_full.jsonl', [
       { step_index: 0, source: 'USER', type: 'USER_INPUT', content: 'desktop full' },
     ]);
-    writeLog(cliRoot, 'dual-conv', 'transcript_full.jsonl', [
+    writeTranscriptFile(cliRoot, 'dual-conv', 'transcript_full.jsonl', [
       { step_index: 0, source: 'USER', type: 'USER_INPUT', content: 'cli full' },
     ]);
-    writeLog(cliRoot, 'cli-only', 'transcript.jsonl', [
+    writeTranscriptFile(cliRoot, 'cli-only', 'transcript.jsonl', [
       { step_index: 0, source: 'USER', type: 'USER_INPUT', content: 'cli only' },
     ]);
 
@@ -253,7 +150,7 @@ describe('paths & config contracts', () => {
   });
 
   it('blocks symlinks, FIFOs, and data/brain directory overlap including case-insensitive APFS aliases', (t) => {
-    const { root, brainDir } = makeSandbox(t);
+    const { root, brainDir } = makeSandbox(t, 'agy-ctx-paths-');
     const outsideDir = join(root, 'outside');
     const outsideLogs = join(outsideDir, '.system_generated', 'logs');
     mkdirSync(outsideLogs, { recursive: true });
@@ -288,8 +185,7 @@ describe('paths & config contracts', () => {
       err => err && err.code === 'SYMLINK_NOT_ALLOWED',
     );
 
-    // openTranscriptFileSafe enforces containment, expectedConversationId, and symlink rejection
-    const validFile = writeLog(brainDir, 'conv-safe-open', 'transcript.jsonl', [
+    const validFile = writeTranscriptFile(brainDir, 'conv-safe-open', 'transcript.jsonl', [
       { step_index: 0, source: 'USER', type: 'USER_INPUT', content: 'safe open' },
     ]);
     const safeOpened = openTranscriptFileSafe(validFile, {
@@ -336,7 +232,6 @@ describe('paths & config contracts', () => {
       err => err && err.code === 'CACHE_BRAIN_OVERLAP',
     );
 
-    // Case-variant alias on case-insensitive volumes (e.g. macOS APFS / Windows NTFS)
     const mixedBrain = join(dirname(brainDir), 'CaseAliasBrain');
     mkdirSync(mixedBrain, { recursive: true });
     const aliasProbe = join(dirname(brainDir), 'casealiasbrain');
@@ -368,7 +263,7 @@ describe('paths & config contracts', () => {
       return;
     }
 
-    const { root, brainDir, dataDir } = makeSandbox(t);
+    const { brainDir, dataDir } = makeSandbox(t, 'agy-ctx-paths-');
     const privateData = ensurePrivateDataDir({ dataDir });
     assert.equal(statSync(privateData).mode & 0o777, 0o700);
 
@@ -382,37 +277,6 @@ describe('paths & config contracts', () => {
       }
     } finally {
       closeDbQuietly(opened.db);
-    }
-  });
-
-  it('collectCandidateBrainRoots preserves unshadowed custom/appData/USERPROFILE/home/default roots cross-platform', (t) => {
-    const { root } = makeSandbox(t);
-    const optBrain = join(root, 'opt-brain');
-    const envBrain = join(root, 'env-brain');
-    const optApp = join(root, 'opt-app', 'Antigravity');
-    const envApp = join(root, 'env-app', 'Antigravity-CLI');
-    const optHome = join(root, 'opt-home');
-    const envHome = join(root, 'env-home');
-    const winHome = join(root, 'win-home');
-    const rawCands = collectCandidateBrainRoots({
-      brainDir: optBrain,
-      appDataDir: optApp,
-      home: optHome,
-      env: { AGY_CONTEXT_BRAIN_DIR: envBrain, ANTIGRAVITY_APP_DATA_DIR: envApp, HOME: envHome, USERPROFILE: winHome },
-    });
-    const cands = rawCands.map(r => r.dir);
-    assert.ok(cands.includes(optBrain));
-    assert.ok(cands.includes(envBrain));
-    assert.ok(cands.includes(join(optApp, 'brain')));
-    assert.ok(cands.includes(join(envApp, 'brain')));
-    assert.ok(cands.includes(join(optHome, '.gemini', 'antigravity', 'brain')));
-    assert.ok(cands.includes(join(envHome, '.gemini', 'antigravity', 'brain')));
-    assert.ok(cands.includes(join(winHome, '.gemini', 'antigravity', 'brain')));
-    for (const defRoot of resolveBrainRoots({ env: {} })) assert.ok(cands.includes(defRoot.dir));
-    if (process.platform !== 'win32') {
-      assert.ok(cands.includes(join(dirname(optApp), 'antigravity', 'brain')));
-      const lowCliEntry = rawCands.find(r => r.dir === join(dirname(envApp), 'antigravity-cli', 'brain'));
-      assert.equal(lowCliEntry?.kind, 'cli');
     }
   });
 });

@@ -226,8 +226,8 @@ node src/mcp/server.mjs --doctor
 node scripts/install.mjs --doctor
 
 # Developer verification suite
-npm run check          # scripts/verify-sync.mjs: syntax, version parity, 4-tool sync, <=400-line cap
-npm test               # Run all 8 test files / 9 test suites (zero external deps)
+npm run check          # scripts/check.mjs: syntax, version parity, 4-tool sync, <=400-line cap (src/scripts/test)
+npm test               # Run all node:test suites (zero external deps)
 npm run privacy-check  # Scan for personal paths, UUIDs, secrets, unsafe sinks, and local leakage
 
 # Uninstall plugin files (preserves SQLite databases and reanchor.local.md)

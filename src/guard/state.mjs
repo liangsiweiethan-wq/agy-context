@@ -7,7 +7,7 @@ import {
   assertDataOutsideBrainDirs, collectCandidateBrainRoots, enforcePrivateDbModes, ensurePrivateDataDir,
   resolveDataDir, resolveGuardDbPath, validateConversationId,
 } from '../core/paths.mjs';
-import { applyBasePragmas, assertDbFilesSafe, isGenuineCorruptionError, isSqliteBusyOrLocked, recoverCorruptDbSafely } from '../core/sqlite.mjs';
+import { applyBasePragmas, assertDbFilesSafe, isGenuineCorruptionError, isSqliteBusyOrLocked, recoverCorruptDbSafely, retryOnSqliteBusy } from '../core/sqlite.mjs';
 
 export const MARKER_PREFIX = '[AGY-CONTEXT REHYDRATE v2';
 export const LEGACY_MARKER_PREFIX = '[AGY-CONTEXT-GUARD REHYDRATE';
@@ -127,7 +127,7 @@ export function openGuardDb(opts = {}) {
   assertDbFilesSafe(dbPath);
   const rem = Number.isFinite(opts?.deadlineAt) ? Math.max(0, Math.floor(opts.deadlineAt - Date.now())) : 1000;
   const busyMs = clampInt(opts?.busyTimeoutMs ?? opts?.busy_timeout_ms ?? rem, 0, 5000, 1000);
-  const verifyOpen = (p) => { assertDbFilesSafe(p); return configureAndInitGuardDb(p, busyMs); };
+  const verifyOpen = (p) => retryOnSqliteBusy(() => { assertDbFilesSafe(p); return configureAndInitGuardDb(p, busyMs); }, opts?.deadlineAt, Math.min(busyMs, 500));
   let db;
   try { db = verifyOpen(dbPath); } catch (err) {
     if (!isGenuineCorruptionError(err)) throw err;
@@ -173,7 +173,7 @@ function readLegacyJsonState(safeCid, opts = {}) {
 /** Load guard state for `cid` from SQLite, with one-time legacy JSON fallback if absent. */
 export function getGuardState(db, cid, opts = {}) {
   const safeCid = validateConversationId(cid);
-  const row = db.prepare(SELECT_STATE_SQL).get(safeCid);
+  const row = retryOnSqliteBusy(() => db.prepare(SELECT_STATE_SQL).get(safeCid), opts?.deadlineAt, 500);
   return row ? normalizeStateRecord(safeCid, row, false) : readLegacyJsonState(safeCid, opts);
 }
 
@@ -208,7 +208,7 @@ function withTimedGuardWriteTx(db, deadlineAt, timeoutResult, fn, nowFn = Date.n
   if (hasDeadline && nowFn() + WRITE_GRACE_MS >= deadlineAt) return timeoutResult;
   if (hasDeadline) db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.min(1000, Math.floor(deadlineAt - nowFn() - WRITE_GRACE_MS)))};`);
   try {
-    try { db.exec('BEGIN IMMEDIATE;'); } catch (err) {
+    try { retryOnSqliteBusy(() => db.exec('BEGIN IMMEDIATE;'), hasDeadline ? deadlineAt - WRITE_GRACE_MS : undefined, 500); } catch (err) {
       if (hasDeadline && isSqliteBusyOrLocked(err)) return timeoutResult;
       throw err;
     }

@@ -4,7 +4,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from '
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const MAX_SRC_LINES = 400;
+const MAX_MJS_LINES = 400;
 const ALLOWED_PLUGIN_FIELDS = new Set([
   'name',
   'displayName',
@@ -47,15 +47,16 @@ function extractCommandTarget(command) {
   return argToken;
 }
 
-export async function runVerifySync({
+export async function runCheck({
   repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..'),
 } = {}) {
   const root = resolve(repoRoot);
   const errors = [];
   let checkedFiles = 0;
 
+  const srcFiles = collectMjsFiles(join(root, 'src'));
   const mjsFiles = [
-    ...collectMjsFiles(join(root, 'src')),
+    ...srcFiles,
     ...collectMjsFiles(join(root, 'scripts')),
     ...collectMjsFiles(join(root, 'test')),
   ];
@@ -63,19 +64,16 @@ export async function runVerifySync({
     errors.push('No .mjs files found under src/, scripts/, or test/.');
   }
   for (const filePath of mjsFiles) {
+    const rel = relative(root, filePath).split('\\').join('/');
     try {
       execFileSync(process.execPath, ['--check', filePath], { stdio: 'pipe' });
       checkedFiles += 1;
     } catch (err) {
-      errors.push(`Syntax check failed for ${relative(root, filePath)}: ${err?.stderr?.toString() || err?.message}`);
+      errors.push(`Syntax check failed for ${rel}: ${err?.stderr?.toString() || err?.message}`);
     }
-  }
-
-  const srcFiles = collectMjsFiles(join(root, 'src'));
-  for (const srcFile of srcFiles) {
-    const lineCount = countLines(srcFile);
-    if (lineCount > MAX_SRC_LINES) {
-      errors.push(`Module exceeds ${MAX_SRC_LINES}-line hard cap (${lineCount} lines): ${relative(root, srcFile).split('\\').join('/')}`);
+    const lineCount = countLines(filePath);
+    if (lineCount > MAX_MJS_LINES) {
+      errors.push(`Module exceeds ${MAX_MJS_LINES}-line hard cap (${lineCount} lines): ${rel}`);
     }
   }
 
@@ -181,6 +179,8 @@ export async function runVerifySync({
   };
 }
 
+export const runVerifySync = runCheck;
+
 function isMainModule() {
   if (!process.argv[1]) return false;
   try {
@@ -191,7 +191,7 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  const report = await runVerifySync();
+  const report = await runCheck();
   console.log(JSON.stringify(report, null, 2));
   process.exit(report.ok ? 0 : 1);
 }

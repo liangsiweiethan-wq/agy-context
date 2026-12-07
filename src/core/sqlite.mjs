@@ -363,3 +363,29 @@ export function prepareWrite(db, sql) {
   stmt.setReadBigInts(true);
   return stmt;
 }
+
+const WIN_SHM_CONTENTION_CODES = new Set([15, 4618, 4874, 5130, 5386]);
+function isTransientWalContention(err) {
+  if (isSqliteBusyOrLocked(err)) return true;
+  if (process.platform === 'win32' && err && typeof err === 'object') {
+    if (Number.isInteger(err.errcode) && WIN_SHM_CONTENTION_CODES.has(err.errcode)) return true;
+    if (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') return true;
+  }
+  return false;
+}
+
+/** Retry a synchronous SQLite op on transient busy/WAL-recovery errors that bypass PRAGMA busy_timeout. */
+export function retryOnSqliteBusy(fn, deadlineAt, capMs = 500) {
+  const now = Date.now();
+  const budgetEnd = now + Math.max(0, Number(capMs) || 0);
+  const limit = Number.isFinite(deadlineAt) ? Math.min(deadlineAt, budgetEnd) : budgetEnd;
+  while (true) {
+    try { return fn(); } catch (err) {
+      if (isTransientWalContention(err) && Date.now() < limit) {
+        Atomics.wait(SLEEP_CELL, 0, 0, 15);
+        continue;
+      }
+      throw err;
+    }
+  }
+}

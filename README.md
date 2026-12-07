@@ -1,6 +1,6 @@
 # AGY Context (`agy-context`)
 
-[English](./README_EN.md) | [安全与隐私说明](./SECURITY.md) | [更新日志](./CHANGELOG.md)
+[English](./README.en.md) | [安全与隐私说明](./SECURITY.md) | [更新日志](./CHANGELOG.md)
 
 面向 Antigravity 的**零外部依赖**统一记忆与上下文守护插件（v2.0.0）：将 `agy-transcript-search` 与 `agy-context-guard` 合二为一，完全基于 Node.js `>= 22.17.0` 内置模块（`node:sqlite`、`node:worker_threads`、`node:fs`、`node:child_process` 与固定环回 `node:http` / `node:https`）构建。一方面通过本地 stdio MCP 服务 `ctx` 提供全量会话目录、双语 FTS5 + ReDoS 安全正则 + 可选本地语义混合检索、批量步骤回读与时间线浏览；另一方面通过 `PreInvocation` Hook 在上下文压缩（`/compact`）与高水位阶段提供低侵入状态回水（`<= 12,000` UTF-8 字节）、多轮压缩预警与启发式分叉历史恢复。
 
@@ -230,8 +230,8 @@ node src/mcp/server.mjs --doctor
 node scripts/install.mjs --doctor
 
 # 开发校验命令
-npm run check          # scripts/verify-sync.mjs：语法、版本一致性、4 工具同步、<=400 行守卫
-npm test               # 运行 8 个测试文件 / 9 组测试套件（零外部依赖）
+npm run check          # scripts/check.mjs：语法、版本一致性、4 工具同步、<=400 行守卫（src/scripts/test）
+npm test               # 运行全量 node:test 测试套件（零外部依赖）
 npm run privacy-check  # 个人路径、真实 UUID、密钥、危险调用与本地漏出扫描
 
 # 卸载（仅移除插件文件，保留数据库与本地覆盖）

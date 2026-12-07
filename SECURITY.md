@@ -53,7 +53,7 @@
 7. **Zero External Dependencies & Automated Hygiene Verification**
    - Zero third-party npm packages (`dependencies` and `devDependencies` are absent/empty); uses only Node.js `>= 22.17.0` standard library modules.
    - Zero `eval`, `new Function`, DOM HTML sinks, or shell string interpolation in runtime code (desktop notifications spawn `/usr/bin/osascript` directly with explicit `argv` array on macOS only).
-   - `scripts/verify-sync.mjs` and `scripts/privacy-scan.mjs` enforce manifest integrity, module size caps (`<= 400` lines), and content scanning across all non-ignored working-tree text files (decoding UTF-8 and UTF-16LE/BE text and failing closed on NUL-corrupted text-extension files) plus all git-tracked working-tree and staged index blobs (including inside `.gitignore`d paths and force-tracked `node_modules/`) for user paths, credential patterns, real UUIDs, personal re-anchor terms, and forbidden transcript/SQLite/journal/quarantine artifacts.
+   - `scripts/check.mjs` and `scripts/privacy-scan.mjs` enforce manifest integrity, module size caps (`<= 400` lines across `src/`, `scripts/`, and `test/`), and content scanning across all non-ignored working-tree text files (decoding UTF-8 and UTF-16LE/BE text and failing closed on NUL-corrupted text-extension files) plus all git-tracked working-tree and staged index blobs (including inside `.gitignore`d paths and force-tracked `node_modules/`) for user paths, credential patterns, real UUIDs, personal re-anchor terms, and forbidden transcript/SQLite/journal/quarantine artifacts.
 
 ---
 

@@ -250,7 +250,8 @@ if (isDirectMain()) {
     const rawIn = await readStdinUtf8();
     const out = runGuardHook(rawIn, process.env);
     process.stdout.write(`${JSON.stringify(out)}\n`);
-  } catch {
+  } catch (err) {
+    if (process.env.AGY_CONTEXT_DEBUG_HOOK === '1') process.stderr.write(`[guard-cli-err] ${err?.code || ''} ${err?.message || err}\n`);
     process.stdout.write('{}\n');
   }
 }
