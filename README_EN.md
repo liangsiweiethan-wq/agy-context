@@ -1,172 +1,244 @@
-# AGY Transcript Search (`agy-transcript-search`)
+# AGY Context (`agy-context`)
 
 [简体中文](./README.md) | [Security & Privacy](./SECURITY.md) | [Changelog](./CHANGELOG.md)
 
-A zero-dependency, strictly read-only local MCP plugin for Antigravity powered by Node.js built-in `node:sqlite` (SQLite FTS5). It maintains per-conversation incremental byte-offset FTS5 indexes with bilingual Chinese/English search, automatic synonym expansion, ReDoS-safe regex search, cross-session querying, and a hard `<= 4096` UTF-8 byte response cap so agents can recall prior decisions, error codes, file paths, and tool actions on demand without bloating the context window.
+A **zero-dependency** unified memory and context-guard plugin (v2.0.0) for Antigravity, consolidating `agy-transcript-search` and `agy-context-guard` onto Node.js `>= 22.17.0` built-in APIs (`node:sqlite`, `node:worker_threads`, `node:fs`, `node:child_process`, and loopback-pinned `node:http` / `node:https`). It combines a local stdio MCP server (`ctx`) for full dual-root catalog discovery, bilingual FTS5 + ReDoS-safe regex + optional local semantic hybrid search, batch reading, and timelines with a fail-open `PreInvocation` hook for lean post-compaction rehydration (`<= 12,000` UTF-8 bytes), token watermark alerts, and heuristic fork history recovery.
 
 ---
 
-## Key Features
+## Architecture
 
-### 1. Strictly Read-Only Incremental Byte-Offset SQLite FTS5 Indexer (Schema v5 + Auto LRU GC)
+```text
++-----------------------------------------------------------------------+
+| Antigravity Desktop & CLI (Strictly Read-Only: O_RDONLY | O_NOFOLLOW)  |
+|  ~/.gemini/antigravity/brain/<cid>/.system_generated/logs/            |
+|  ~/.gemini/antigravity-cli/brain/<cid>/.system_generated/logs/        |
++-----------------------------------+-----------------------------------+
+                                    |
+          +-------------------------+-------------------------+
+          v                                                   v
++-----------------------------------+       +-----------------------------------+
+| Core Index & Search Pipeline      |       | PreInvocation Context Guard Hook  |
+| src/core/* + src/index/*          |<------| src/guard/{cli,rehydrate,notify}  |
+| src/search/*                      |  (1)  | -> guard.sqlite (isolated DB)     |
+| -> index.sqlite (catalog + FTS5   |       | -> optional reanchor.local.md     |
+|    + optional Float32Array vecs)  |       | -> 150k/280k/400k notices (macOS) |
++-----------------+-----------------+       +-----------------------------------+
+                  |                                  (1) Heuristic SQL fork matching
+                  | Optional (off by default; loopback SSRF)
+                  v
++-----------------------------------+
+| src/semantic/{provider,vector}    |
+| 127.0.0.1 / ::1 / localhost       |
+| OpenAI /v1/embeddings | Ollama    |
++-----------------+-----------------+
+                  |
+                  v
++-----------------------------------+
+| Local Stdio MCP Server (ctx)      |
+| src/mcp/{server,tools}.mjs        |
+| ctx_sessions | ctx_search         |
+| ctx_read     | ctx_timeline       |
+| (ctx_* content[0].text <= 4096B)   |
++-----------------------------------+
+```
 
-- **Strictly Read-Only Source Access**: Opens Antigravity transcript logs read-only via `openSync(source.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` (on POSIX, rejecting symlinks at `open` and preventing named-pipe/FIFO blocking) + `fstatSync` `dev`/`ino` verification and streams in bounded 256 KiB chunks — never writes, modifies, truncates, or locks any file inside `brain/`.
-- **Primary + Fallback Source Handling**: Reads `transcript_full.jsonl` when present, falls back to `transcript.jsonl` if absent, and automatically rebuilds the cache when switching from `transcript.jsonl` to `transcript_full.jsonl`.
-- **Incremental Append & Partial-Write Safety**: Persists `byte_offset`, `source_dev`, `source_ino`, `source_mtime_ns`, `prefix_sha256`, `file_size`, and `schema_version` (`'5'`) in `<dataDir>/cache/<conversation_id>.sqlite`. Subsequent calls parse only newly appended bytes while stopping before any incomplete trailing JSONL line during in-flight writes.
-- **Contentless FTS5 Storage, Compact Rebuild & Adaptive Query Plan**: Schema v5 adopts contentless FTS5 (`content='', contentless_delete=1`) and stores `NULL` in `steps.fts_text` whenever it matches `raw_text` (read via `COALESCE(s.fts_text, s.raw_text)`, plus `VACUUM;` and `PRAGMA wal_checkpoint(TRUNCATE)` once a full or deferred `vacuum_pending` rebuild completes); broad searches force `steps_fts CROSS JOIN steps s` to avoid `idx_steps_noise_step` index-order inversion, while narrow `after_step`/`before_step` ranges (`<= 1000` steps) retain PK range lookup.
-- **Ownership-Verified Safe LRU Cache GC (`src/cache-gc.mjs`)**: Warm cache hits refresh only the cache `.sqlite` mtime (`utimesSync` throttled to 60s, never source files); post-write and post-cross-session pruning check total `mtimeNs` byte/file caps (`256 MiB` / `100` DB defaults) via a stat-only fast path before verifying ownership lazily (`steps`/`meta` column schemas, `cjk_bigrams` FTS5 definition, valid `schema_version`/`source_file`/`plugin_id`). Eviction switches to `PRAGMA locking_mode=EXCLUSIVE` + `PRAGMA journal_mode=DELETE` and `BEGIN EXCLUSIVE` so active WAL readers or writers trigger `SQLITE_BUSY` and abort eviction cleanly (unlinking `.sqlite` under lock on POSIX or immediately after close on Windows with `dev`/`ino` sidecar checks down to `85%`, ignoring foreign/busy `.sqlite` files and symlinks; configurable via `AGY_TRANSCRIPT_CACHE_MAX_MB` and `AGY_TRANSCRIPT_CACHE_MAX_FILES`, `0` disables).
-- **Automatic Self-Healing Rebuild**: Detects log truncation/shrink (`fileSize < savedByteOffset`), content fingerprint/inode changes (`prefix_sha256`, `source_dev`, `source_ino`), same-size `mtimeNs` changes, source file switches, schema upgrades (e.g. v2/v3/v4 -> v5), or genuine SQLite corruption and rebuilds cleanly (never deleting caches on transient `SQLITE_BUSY` or permission errors).
+---
 
-### 2. Bilingual Search, Explicit `OR`, Synonym Expansion & ReDoS-Safe Regex
+## Core Contracts & Features
 
-- **Exact Code, Error Code & Path Matching**: Indexes FTS5 `unicode61` text segmented at CJK boundaries so no-space mixed queries (e.g., `"我们使用SQLite数据库"`, `"修复ECONNREFUSED错误"`) as well as identifiers (`byte_offset`, `ECONNREFUSED`, `src/auth/token-store.mjs`) match reliably. Every query clause is strictly double-quoted (`raw_text:"..."`, `cjk_bigrams:"..."`) to prevent FTS5 syntax errors or operator injection from `-`, `/`, `.`, `:`, or `AND`/`NOT`/`NEAR`.
-- **Explicit Uppercase `OR` Multi-Branch Search**: Standalone uppercase `OR` outside balanced double quotes splits into up to 8 deduplicated independent FTS5 branches (truncating extras with `branches_truncated: true` rather than falling back to literal `AND "OR"`), merging hits with a `+15% * (matchedBranches - 1)` boost; double quotes protect `OR` from splitting (space-separated ASCII tokens within a branch match via FTS5 `AND` term matching, and lowercase `or` / literal `"NOT AND OR"` likewise remain literal terms).
-- **CJK Bigram + Phrase & Single-Char Accuracy**: Extracts Han, Hiragana, Katakana (including long-vowel marks `ー`/`ｰ`), and Hangul runs into overlapping 2-grams (`cjk_bigrams`) while enforcing exact checks for single characters and CJK runs `>= 3` chars — delivering accurate multi-character matching (e.g., `"压缩"`, `"报错"`, `"增量索引"`, `"テスト"`, `"인덱스"`) without false matches across punctuation (`"甲乙，乙丙"` vs `"甲乙丙"`) or non-adjacent chars.
-- **3-Stage Zero-Hit Fallback Pipeline (`expand: true` default)**:
-  - **Stage 1 (`exact`)**: Runs the exact multi-branch FTS5 query.
-  - **Stage 2 (`expanded`)**: Triggered only when Stage 1 yields 0 hits; expands `>= 2`-char CJK and non-CJK terms using 116 curated bidirectional CJK↔EN engineering/DevOps/MCP/Antigravity clusters (`src/synonyms.mjs`, up to 4 synonyms/term and 24 FTS5 clauses total) and post-filters `>= 3`-char CJK groups to prevent bigram collisions (returns `match_mode: "expanded"` and `expanded_terms`).
-  - **Stage 3 (`relaxed`)**: Triggered only when both Stage 1 and Stage 2 yield 0 hits; flattens multi-unit single-branch or multi-branch queries, removes common stopwords (`the`/`of`/`的`/`在`/`和`, etc.) when non-stopwords remain, and queries up to 8 deduplicated unit `OR` branches (reports `match_mode: "relaxed"` on hits, or `match_mode: "exact"` when all stages return 0 hits).
-- **Two-Layer ReDoS-Safe Regex Search (`mode: "regex"`)**: Layer 1 (`compileSafeRegex`) statically rejects non-string/empty/`> 200`-char/NUL patterns, backreferences, lookarounds, nested quantifiers and quantified alternations with outer repetition `max > 1`, adjacent variable-length quantifiers without an intervening mandatory fixed-length (`min === max >= 1`) atom, `> 8` variable-length quantifiers, `> 4` unbounded quantifiers, and oversized `{n,m}` repetitions (`> 50/100`), throwing coded `INVALID_REGEX`. Layer 2 offloads regex batch evaluation (`25` rows/batch) to an isolated `node:worker_threads` worker (`src/regex-worker.mjs`) started early alongside I/O and waited via `SharedArrayBuffer`/`Atomics.wait()` against `250 ms` (single-session) / `600 ms` (cross-session) warm budgets (`1500 ms` / `2000 ms` on the first cold worker isolate in a process): `worker.terminate()` hard-preempts backtracking inside the worker (`partial: true`) so regex backtracking cannot freeze the stdio MCP event loop, while preceding/interleaved synchronous SQLite operations and progressive sync checkpoints apply cooperative deadline checks (`busy_timeout` clamped down to `0 ms`, reserving ~50 ms for checkpoint commit).
-- **Three Ranking Modes (`sort`)**:
-  - `hybrid` (default): Combines normalized BM25 relevance (60%), step recency (32%), and role boost (`+0.12` for `USER_INPUT` / `PLANNER_RESPONSE`, `+0.08` for `ERROR_MESSAGE`), plus multi-branch and cross-session recency weights.
-  - `recent`: Orders matches by `step_index DESC` (and session recency in cross-session search).
-  - `relevance`: Orders matches by BM25 relevance (`bm25 ASC, step_index DESC`).
+### 1. Dual-Root Full Catalog & Unified Incremental SQLite Store (`index.sqlite`)
 
-### 3. XML Boilerplate Stripping, `is_noise` Filtering & Hard 4096-Byte Cap
+- **Unbounded Desktop + CLI Discovery**: Streams all sessions across both `~/.gemini/antigravity/brain` (`desktop`) and `~/.gemini/antigravity-cli/brain` (`cli`) without the legacy 500-entry truncation cap. When the same ID exists in both roots, Desktop takes precedence; within a session, `transcript_full.jsonl` is preferred over `transcript.jsonl`.
+- **Strictly Read-Only Source Access**: Validates `conversation_id`, rejects symlinks segment-by-segment via `lstatSync()`, verifies `realpathSync()` containment inside `brain/` (both MCP reads and PreInvocation hooks open transcripts via `openTranscriptReadOnly` / `openTranscriptFileSafe`), opens files read-only (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstatSync()` `dev`/`ino` verification on POSIX; pre/post `lstatSync` + `fstatSync` verification on Windows to narrow NTFS reparse-point windows), and streams in 256 KiB UTF-8-safe chunks — never modifying or locking source transcripts.
+- **Unified Schema v2 (`<dataDir>/index.sqlite`)**: Applies `PRAGMA busy_timeout` FIRST before any query or WAL transition, then enables `WAL`, `auto_vacuum=INCREMENTAL`, `synchronous=NORMAL`, and `foreign_keys=ON` (automatically drops and rebuilds v1 derived cache to v2 inside `BEGIN IMMEDIATE`, and refuses any non-`'1'` / non-`'2'` schema tag such as `'2.1'` or `'99'` with `UNSUPPORTED_SCHEMA_VERSION` without modifying it):
+  - `sessions`: persistent catalog metadata and incremental file fingerprints (`source_root`, `source_file`, `source_dev`, `source_ino`, `mtime_ns`, `size_bytes`, `prefix_sha256`, `indexed_offset`, `indexed_steps`, `max_step`, `last_accessed_ms`). Resuming appends verifies full-prefix SHA-256 over `0..indexed_offset` plus `(source_dev, source_ino, source_file)` identity and re-checks expected row state inside `BEGIN IMMEDIATE`.
+  - `steps`: committed in 200-step batches with cooperative deadline checks, incomplete trailing JSONL holdback, automatic rebuild on truncation/mid-file or same-size rewrite/source upgrade, and deduplicated `fts_text` (`USER_INPUT`/`PLANNER_RESPONSE` retained up to 16,000 chars; `GENERIC` head+tail capped at 2,500 chars).
+  - `steps_fts`: contentless FTS5 index (`content='', contentless_delete=1`, `tokenize='unicode61'`) using adaptive `CROSS JOIN` for broad queries, PK range `JOIN` for narrow windows, and global cross-session BM25 IDF ranking.
+  - `step_embeddings`: lazily cached `Float32Array` BLOB embeddings with `FOREIGN KEY(step_id) REFERENCES steps(id) ON DELETE CASCADE`, re-verifying live step existence in `BEGIN IMMEDIATE` before persisting after async embedding calls.
+- **Serialized Quarantined Self-Healing & Safe LRU Pruning**: Rebuilds `index.sqlite` automatically only on genuine `SQLITE_CORRUPT`/`SQLITE_NOTADB` (masked `& 0xff`, never on `SQLITE_BUSY`/`SQLITE_LOCKED`) via `recoverCorruptDbSafely()`, which acquires an exclusive advisory lock, re-checks whether a peer already repaired the DB, and otherwise renames corrupt files to `.corrupt-*` (retaining at most one recent backup) without touching source logs. When allocated DB pages + WAL exceed `AGY_CONTEXT_CACHE_MAX_MB` (default `256` MiB; `0` disables), `pruneIndexedStepsIfNeeded()` verifies `PRAGMA wal_checkpoint(TRUNCATE)` reports `busy === 0`, clears `steps` and `steps_fts` (cascading to `step_embeddings`) for oldest `last_accessed_ms` unprotected sessions down to 85% while keeping `sessions` catalog rows intact, and runs `PRAGMA incremental_vacuum(2000)`.
 
-- **High-Signal Preservation & Denoised Indexing**: Schema v5 retains exact `raw_text` (`USER_INPUT` up to 16,000 chars without stripping XML tags, used by `transcript_read_steps` and `LENGTH(raw_text) AS chars`) and stores cleaned `fts_text` (up to 16,000 chars, or `NULL` when identical to `raw_text` and `''` when boilerplate-only) for `steps_fts`, FTS checks, non-system regex scans, and snippets. Linearly strips `<ADDITIONAL_METADATA>`, `<USER_SETTINGS>`, `<USER_SETTINGS_CHANGE>`, `<CONTEXT_SUMMARY>`, and trailing harness-injected `The following is a <SYSTEM_MESSAGE> not actually sent by the user. ... <SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` blocks outside `<USER_REQUEST>` while preserving literal tags pasted inside user requests, and marks `SYSTEM_MESSAGE`, `CHECKPOINT`, and anchored rehydration dumps with `is_noise = 1` (suppressed unless `include_system: true` or `role: "system"`).
-- **Progressive Disclosure (`chars` & `around_step`)**: Every search hit, timeline entry, and read step includes integer `chars` (`LENGTH(raw_text)`), and `transcript_read_steps` supports contextual `around_step`/`window` reading in addition to explicit step ranges.
-- **Exact Binary-Search Context Budget Enforcement**: All 4 tools (`transcript_list_sessions`, `transcript_search`, `transcript_read_steps`, `transcript_timeline`) share `fitPayloadToByteLimit(..., 4096)`, binary-searching text lengths for optimal 4KB byte utilization; for `sessions`, primary `workspaces` are preserved while slicing tail items rather than wiping all `workspaces` to `[]` (all outputs including errors strictly stay valid JSON `<= 4096` UTF-8 bytes).
+### 2. Bilingual Search, ReDoS-Safe Regex & Batch Reading
+
+- **CJK + English + Code Matching**: Extracts overlapping 2-grams (`cjk_bigrams`) across Han, Hiragana, Katakana (including long-vowel marks `ー`/`ｰ`), and Hangul runs while verifying single-char and `>= 3`-char CJK runs, supporting no-space mixed tokens (e.g., `"修复ECONNREFUSED错误"`), error codes, and file paths with strict double-quote escaping.
+- **Explicit Uppercase `OR` & 3-Stage Zero-Hit Fallback**: Splits standalone uppercase `OR` outside balanced quotes into up to 8 deduplicated branches (`branches_truncated: true` if capped); runs `Stage 1 (exact)` -> `Stage 2 (expanded)` across 116 curated bidirectional CJK↔EN clusters -> `Stage 3 (relaxed)` stopword-stripped `OR`.
+- **Flexible Targets**: Accepts single `conversation_id`, `conversation_ids` array (1–15 IDs), or wildcard `"*"` (with `exclude_conversation_id`, `source`, `workspace`, `max_sessions`, skipping transcripts over `25 MiB` total size when needing cold/full rebuild or when warm incremental delta exceeds `2 MiB` during `"*"` discovery via `skipped_large`).
+- **Withheld-Result Contract & Brain Safety**: When single-target reads, timelines, or explicit searches cannot verify current source state under budget or cold-size limits, they return `ok: false` with `reason: "TIMED_OUT"` or `"TRANSCRIPT_TOO_LARGE"`, `partial: true`, and `stale_cache: true` on sync — callers should never interpret withheld/partial results as absence. Symlinked `brain/` directories are rejected (`SYMLINK_NOT_ALLOWED`).
+- **Two-Layer ReDoS Guard (`mode: "regex"`)**: Static guard (`compileSafeRegex`) rejects oversized (`> 200`-char), backreference, lookaround, empty character classes (`[]`, `[^]`), and nested/alternation quantifier patterns with `INVALID_REGEX`; runtime evaluation runs off-thread in `node:worker_threads` synchronized via `SharedArrayBuffer`/`Atomics.wait()` with immediate `worker.terminate()` preemption on deadline expiry, enforcing hard `2000`-row and `2,000,000`-char scan ceilings (without exempting an oversized first row, reporting `partial: true` and NUL-safe `chars`).
+- **Batch `ctx_read`, `ctx_timeline` & Redacted Error Payloads**: `ctx_read` supports strictly one mutually exclusive mode (`start_step`+`end_step`, `around_step`+`window`, `steps`, or `ranges`), capped at 50 steps/call with `next_step` pagination, `clean_user: true` default XML stripping, and water-filling text budgeting. `sanitizeIdentifierEcho()` restricts `Unexpected argument`, `Unknown tool`, and `Method not found` echoes to safe identifiers (`[redacted]` otherwise), `sanitizeErrorMessage()` redacts common OS, UNC (`\\...` / `//...`), `~user`, relative, known host base, and quoted paths to `[path]` (caveat: unquoted extensionless filenames cutting at prose stopwords or >8 space-separated words, unquoted `.ext` filenames >12 words or hitting stop tokens, embedded quotes, or spaced paths under unrecognized custom roots may only be partially redacted), serialized MCP tool payload `content[0].text` (`ctx_*` results and tool errors, not the outer JSON-RPC response framing) fits inside `fitPayloadToByteLimit(..., 4096)` (`<= 4096` UTF-8 bytes), and outer JSON-RPC error envelopes sanitize echoed identifiers and messages.
+
+### 3. PreInvocation Context Guard Hook (`guard.sqlite`)
+
+- **Isolated State Database, CAS Claiming & Safe Hook Resolution**: `hooks.json` probes `AGY_PLUGIN_ROOT`, `PLUGIN_ROOT`, and `~/.gemini/config/plugins/agy-context` in order for the first **absolute** directory path containing `src/guard/cli.mjs` (ignoring unset or relative env overrides and never falling back to workspace `.`). Fast session catalog probing scans backward up to `512 KiB` from EOF for accurate tail metadata (`approx_steps` and `updated_at`). The guard hook opens transcripts strictly via `openTranscriptFileSafe` (verifying brain-root containment and `expectedConversationId`), streams bounded fd chunks under a shared hook deadline, and persists state in `<dataDir>/guard.sqlite` (`WAL` mode) via CAS/non-regressing `claimGuardCheckpoint` and `saveGuardState` inside `BEGIN IMMEDIATE` with write-grace deadline re-checks — rolling back and failing open (`{}`) without marking unfinished checkpoints handled on timeout.
+- **Lean Post-Compaction Rehydration (`<= 12,000` UTF-8 bytes)**: Emits `{"injectSteps":[{"systemMessage":{"systemMessage": ...}}]}` with **zero `metadata` property** (avoiding Antigravity 2.38.0 panic) only on fresh `CHECKPOINT` events (stale checkpoints with initial gap `> 8` steps are skipped), honoring both v1 and v2 rehydration markers for idempotency. Normal turns emit `{}` with zero Prompt Cache overhead.
+- **Noise Suppression, Path Sanitization & Workspace Context**: Strips outer XML wrappers and trailing harness system blocks, filters bare `/compact` while keeping `/compact <instructions>`, suppresses low-info short turns, folds `> 500`-char pastes, sanitizes transcript-derived paths via `sanitizeDisplayPath` (stripping `\r`/`\n`/control chars/ANSI escapes/Unicode bidi overrides/zero-width & invisible format chars/Unicode tag block chars/line-paragraph separators/backticks and clamping to `<= 260` chars), lists recently modified file paths from edit tools, and discovers `AGENTS.md`/`GEMINI.md` files in touched repositories.
+- **Watermark & Multi-Compaction Alerts**: Tracks active token counts per `PLANNER_RESPONSE` and fires deduplicated macOS desktop notices at `150k`, `280k`, and `400k` tokens (reset on `CHECKPOINT`; suppressed for CLI transcripts, `AGY_CONTEXT_NO_NOTIFY=1`, and `NODE_TEST_CONTEXT`). Compaction count `>= 2` emits a `Multi-Compaction Alert`; earlier timeline entries are automatically slimmed when exceeding history limits (`#1` origin + pre-checkpoint bridge + latest epoch verbatim).
+- **Heuristic Fork History & Section 5 Preservation**: Because transcripts carry no dedicated verified parent-ID lineage index, branching sessions resolve up to 4 hops via heuristic SQL catalog matching in `index.sqlite` with bounded directory-scan fallback, reopening every candidate via `openTranscriptFileSafe` and verifying boundary `max_step` existence, `epoch <= hopEpoch + 5000`, and non-home workspace compatibility while explicitly labeling injected ancestor turns as `heuristic pre-branch`. Hard 12KB UTF-8 truncation **always preserves** trailing `## 5. Post-Compact State Anchor`. Uses a clean neutral default note or an optional regular non-symlink `<dataDir>/reanchor.local.md` override (`<= 2048` bytes, verified via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`).
+- **Fail-Open Subprocess**: `node ./src/guard/cli.mjs` catches all errors and exits `0` with `{}`.
+
+### 4. Optional Local Semantic & Hybrid Search (Disabled by Default)
+
+- Zero network requests when `AGY_CONTEXT_EMBEDDING_ENDPOINT` is unset (`mode: "semantic"` throws `SEMANTIC_NOT_CONFIGURED`; `mode: "hybrid"` falls back seamlessly to FTS5, whereas configured failing endpoints surface explicit errors rather than silently swallowing misconfiguration). When an opt-in non-loopback HTTPS endpoint is configured, up to `2000` characters per uncached step are sent off-machine and `ctx_search` advertises `openWorldHint: true`.
+- **Loopback SSRF Guard & Loopback-Pinned Transport**: Only permits `http:`/`https:` URLs targeting `127.0.0.1`, `::1`, `[::1]`, or `localhost`, resolves loopback hostnames within the request `deadlineAt` budget before connecting to verify all IPs are loopback, connects directly to the verified loopback IP over `node:http`/`node:https` with preserved `Host` header (preventing loopback DNS-rebinding TOCTOU), rejects HTTP 3xx redirects (`EMBEDDING_REQUEST_FAILED`), and caps response payloads at `2 MiB`. Non-loopback endpoints are rejected (`REMOTE_EMBEDDING_BLOCKED`) unless `AGY_CONTEXT_ALLOW_REMOTE_EMBEDDING='1'` is explicitly set, which requires `https:` (`REMOTE_HTTPS_REQUIRED`, without loopback pinning).
+- Supports OpenAI `/v1/embeddings` and Ollama `/api/embeddings` (or `/api/embed`), enforcing hard `2000`-row and `2,000,000`-char scan ceilings (no first-row exemption, NUL-safe `CAST(raw_text AS BLOB)` accounting, `partial: true` on cap), caching `Float32Array` vectors in `step_embeddings` (storing a SHA-256 hash of `origin + pathname + search` under `meta['embedding_endpoint:<model>']` so changing host/path/query invalidates cached vectors for that model without persisting query-string credentials in plaintext, while atomically verifying scope in read snapshots and `BEGIN IMMEDIATE` writes alongside live step identity and `raw_text` SHA-256), and combining FTS5 + vector ranks via Reciprocal Rank Fusion (`k = 60`).
 
 ---
 
 ## MCP Tools Reference
 
-Registered in `mcp_config.json` as a local stdio MCP server (`node ${PLUGIN_ROOT}/src/mcp-server.mjs`), providing 4 **read-only, non-destructive, idempotent** tools (all marked `eager: true`):
+Registered in `mcp_config.json` as server `ctx` with 4 read-only, non-destructive, idempotent tools (`eager: true`; `openWorldHint: false` by default, switching to `true` on `ctx_search` only when opt-in remote HTTPS embeddings are enabled):
 
-### 1. `transcript_list_sessions`
+### 1. `ctx_sessions`
 
-List recent local Antigravity sessions sorted by modification time (`mtimeNs DESC`), with cleaned `first_prompt` previews, approximate step counts, and extracted `workspaces` hints (filtering out internal skill/plugin/cache paths and deprioritizing bare home directories). Streams up to `500` root entries via `opendirSync()` and reads metadata from at most `120` candidate transcripts within a `500 ms` cooperative deadline (head 64 KiB + tail 16 KiB plus a bounded `<= 2 MiB` middle scan for large `SYSTEM_MESSAGE`-headed sessions lacking `USER_INPUT` in head/tail, failing open on cap/deadline), hiding confirmed promptless internal `SYSTEM_MESSAGE` subagent/swarm sessions by default.
-
-| Parameter | Type | Required | Default | Description |
-|---|---|---|---|---|
-| `limit` | `integer` | No | `10` | Maximum recent sessions to return (`1`–`30`) |
-| `query` | `string` | No | — | Case-insensitive substring filter (`conversation_id`, `first_prompt`, or `workspaces`) |
-| `workspace` | `string` | No | — | Case-insensitive substring filter matching `workspaces` |
-| `include_empty` | `boolean` | No | `false` | Include sessions with `approx_steps === 0` and empty `first_prompt` |
-| `include_subagents` | `boolean` | No | `false` | Include promptless internal subagent/swarm sessions starting with `SYSTEM_MESSAGE` (tagged `is_subagent: true`) |
-
-### 2. `transcript_search`
-
-Search a single conversation transcript (valid `conversation_id`) or across recent sessions using sentinel `"*"` (enforcing global Stage 1 → Stage 2 → Stage 3 FTS staging, skipping uncached cold files `> 25 MiB` via `skipped_large`, and honoring `5000 ms` FTS / `600 ms` warm (`2000 ms` first-cold-worker) regex deadlines).
+List recent Desktop and CLI sessions sorted by modification time.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `conversation_id` | `string` | Yes | — | Conversation ID matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, or `"*"` for cross-session search |
-| `query` | `string` | Yes | — | Search query (FTS5 keywords/CJK/explicit uppercase `OR`, or regex when `mode="regex"`) |
-| `mode` | `string` | No | `"fts"` | Search mode: `"fts"` \| `"regex"` |
-| `expand` | `boolean` | No | `true` | Enable CJK↔EN synonym expansion and relaxation on 0 hits (FTS mode) |
-| `include_system` | `boolean` | No | `false` | Include `is_noise = 1` system, checkpoint, and rehydration noise steps |
-| `role` | `string` | No | `"all"` | Role filter: `"all"` \| `"user"` \| `"assistant"` \| `"error"` \| `"tool"` \| `"system"` |
-| `after_step` | `integer` | No | — | Inclusive lower bound (`step_index >= after_step`; single conversation only) |
-| `before_step` | `integer` | No | — | Inclusive upper bound (`step_index <= before_step`; single conversation only) |
-| `sort` | `string` | No | `"hybrid"` | Ranking mode: `"hybrid"` \| `"recent"` \| `"relevance"` |
-| `limit` | `integer` | No | `8` | Maximum hits to return (`1`–`20`) |
-| `max_sessions` | `integer` | No | `6` | Maximum recent sessions to scan when `conversation_id` is `"*"` (`1`–`15`) |
-| `workspace` | `string` | No | — | Filter candidate sessions by workspace substring when `conversation_id` is `"*"` |
+| `source` | `string` | No | `"all"` | Filter by origin: `"all"` \| `"desktop"` \| `"cli"` |
+| `limit` | `integer` | No | `15` | Maximum sessions returned (`1`–`50`) |
+| `query` | `string` | No | — | Case-insensitive substring match (`conversation_id`, `first_prompt`, `workspaces`) |
+| `workspace` | `string` | No | — | Case-insensitive workspace path substring filter |
+| `since` | `string` | No | — | ISO-8601 timestamp, epoch ms, or relative duration (`"7d"`, `"24h"`, `"30m"`) |
+| `exclude_conversation_id` | `string` | No | — | Exclude a specific conversation ID |
+| `include_empty` | `boolean` | No | `false` | Include sessions with zero steps and empty prompt |
+| `include_subagents` | `boolean` | No | `false` | Include promptless internal `SYSTEM_MESSAGE`-headed subagent sessions |
 
-### 3. `transcript_read_steps`
+### 2. `ctx_search`
 
-Read raw step contents, `chars` sizes, and referenced file lists using either an explicit range (`start_step`..`end_step`) or a contextual window (`around_step` ± `window`). Range and window parameters are strictly mutually exclusive. Returns at most `50` steps per call (`truncated: true` + `next_step` when paginated).
+Search one conversation, a batch of conversations, or across recent conversations (`"*"`).
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `conversation_id` | `string` | Yes | — | Conversation ID (`"*"` is rejected) |
-| `start_step` | `integer` | No* | — | Inclusive start step (`>= 0`; requires `end_step`, mutually exclusive with `around_step`/`window`) |
-| `end_step` | `integer` | No* | — | Inclusive end step (`>= start_step`; requires `start_step`, mutually exclusive with `around_step`/`window`) |
-| `around_step` | `integer` | No* | — | Center step for contextual window reading (`>= 0`; mutually exclusive with `start_step`/`end_step`) |
-| `window` | `integer` | No | `2` | Steps before and after `around_step` (`0`–`10`; valid only with `around_step`) |
-| `max_chars` | `integer` | No | `3200` | Character budget (`200`–`3800`); long steps are truncated fairly |
+| `conversation_id` | `string` | Yes* | — | Single conversation ID or `"*"` for cross-session search |
+| `conversation_ids` | `string[]` | Yes* | — | Array of `1`–`15` conversation IDs (alternative to `conversation_id`) |
+| `query` | `string` | Yes | — | Search query (FTS5 terms/CJK/uppercase `OR`, regex, or semantic text) |
+| `mode` | `string` | No | `"fts"` | `"fts"` \| `"regex"` \| `"semantic"` \| `"hybrid"` |
+| `expand` | `boolean` | No | `true` | Enable 3-stage synonym expansion and relaxation in FTS mode |
+| `include_system` | `boolean` | No | `false` | Include `is_noise = 1` system, checkpoint, and rehydration steps |
+| `role` | `string` | No | `"all"` | `"all"` \| `"user"` \| `"assistant"` \| `"error"` \| `"tool"` \| `"system"` |
+| `after_step` / `before_step` | `integer` | No | — | Inclusive step bounds (single conversation only) |
+| `sort` | `string` | No | `"hybrid"` | `"hybrid"` \| `"recent"` \| `"relevance"` |
+| `limit` | `integer` | No | `8` | Maximum hits returned (`1`–`20`) |
+| `exclude_conversation_id` | `string` | No | — | Exclude a conversation ID during `"*"` search |
+| `source` | `string` | No | `"all"` | Cross-session origin filter: `"all"` \| `"desktop"` \| `"cli"` |
+| `workspace` | `string` | No | — | Cross-session workspace filter |
+| `max_sessions` | `integer` | No | `6` | Maximum recent sessions scanned in `"*"` mode (`1`–`15`) |
 
-> \* Provide EITHER `start_step` + `end_step`, OR `around_step` (with optional `window`).
+### 3. `ctx_read`
 
-### 4. `transcript_timeline`
-
-Inspect recent denoised conversation entries (user messages, referenced files, or all key events) with `chars` sizes in reverse chronological order to locate relevant `step_index` ranges quickly.
+Batch-read steps from a single conversation using strictly **one** selection mode (`start_step`+`end_step`, `around_step`+`window`, `steps`, or `ranges`).
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `conversation_id` | `string` | Yes | — | Conversation ID (`"*"` is rejected) |
-| `kind` | `string` | No | `"all"` | Entry filter: `"all"` \| `"user"` \| `"files"` |
-| `limit` | `integer` | No | `20` | Maximum entries to return (`1`–`50`) |
-| `include_system` | `boolean` | No | `false` | Include `is_noise = 1` system, checkpoint, and rehydration noise steps |
+| `conversation_id` | `string` | Yes | — | Target conversation ID (`"*"` rejected) |
+| `start_step` / `end_step` | `integer` | No* | — | Contiguous step range (`0 <= start_step <= end_step`) |
+| `around_step` / `window` | `integer` | No* | `window: 2` | Context window around a step (`window` `0`–`10`) |
+| `steps` | `integer[]` | No* | — | Specific step indices (`1`–`20` non-negative integers) |
+| `ranges` | `object[]` | No* | — | Batch of `{ start_step, end_step }` ranges (`1`–`10` items) |
+| `role` | `string` | No | `"all"` | `"all"` \| `"user"` \| `"assistant"` \| `"error"` \| `"tool"` \| `"system"` |
+| `include_system` | `boolean` | No | `false` | Include `is_noise = 1` steps when `role === "all"` |
+| `clean_user` | `boolean` | No | `true` | `true` uses stripped `fts_text` to save budget; `false` returns `raw_text` |
+| `max_chars` | `integer` | No | `3200` | Water-filled text character budget (`200`–`3800`) |
+| `source` | `string` | No | `"all"` | Preferred `brain/` root origin: `"all"` \| `"desktop"` \| `"cli"` |
+
+### 4. `ctx_timeline`
+
+Inspect key denoised conversation entries in reverse chronological order.
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `conversation_id` | `string` | Yes | — | Target conversation ID (`"*"` rejected) |
+| `kind` | `string` | No | `"all"` | `"all"` \| `"user"` \| `"files"` \| `"checkpoints"` |
+| `limit` | `integer` | No | `20` | Maximum entries returned (`1`–`50`) |
+| `after_step` / `before_step` | `integer` | No | — | Optional inclusive step bounds |
+| `include_system` | `boolean` | No | `false` | Include `is_noise = 1` system/checkpoint noise steps |
+| `source` | `string` | No | `"all"` | Preferred `brain/` root origin: `"all"` \| `"desktop"` \| `"cli"` |
 
 ---
 
-## Prerequisites & Security/Privacy Posture
+## Bundled Rules & Skills
 
-### Prerequisites
+- [`rules/AGENTS.md`](./rules/AGENTS.md): Plain Markdown rule (no YAML frontmatter) guiding models to use `ctx_*` tools instead of reading raw `transcript*.jsonl`, batch reads via `ctx_read({ ranges | steps })`, batch searches via `ctx_search({ conversation_ids })`, exclude the active conversation on `"*"`, and act on `Multi-Compaction Alert`.
+- [`skills/context-recovery/SKILL.md`](./skills/context-recovery/SKILL.md): Step-by-step post-compaction and cross-session recovery workflow skill.
 
-1. **Node.js ≥ 22.17.0** (uses built-in unflagged `node:sqlite` `DatabaseSync` with FTS5; **zero external npm dependencies**).
-2. Local Antigravity conversation logs under `~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/`.
+---
 
-### Local Paths Read & Written (Cross-Platform)
+## Environment Variables & Optional Semantic Setup
 
-| Purpose | Access | Path |
+| Variable | Default | Purpose |
 |---|---|---|
-| Antigravity transcript logs | **Strictly read-only** | `~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/{transcript_full.jsonl,transcript.jsonl}` |
-| Plugin install directory | Install / Uninstall | `~/.gemini/config/plugins/agy-transcript-search/` |
-| SQLite cache directory (POSIX `0o700`) | Read / Write | `~/.gemini/antigravity/plugin_data/agy-transcript-search/cache/` |
-| Per-conversation SQLite cache (POSIX `0o600`) | Read / Write | `~/.gemini/antigravity/plugin_data/agy-transcript-search/cache/<conversation_id>.sqlite` |
+| `AGY_CONTEXT_BRAIN_DIR` | Desktop + CLI roots | Override a single active `brain/` directory (all runtime DB, doctor, install/upgrade, and uninstall overlap guards still protect active overrides, `ANTIGRAVITY_APP_DATA_DIR`, and OS-default Desktop/CLI brain roots together) |
+| `ANTIGRAVITY_APP_DATA_DIR` | `~/.gemini/antigravity` | Override Antigravity base app data directory (discovers both Desktop & CLI `brain/` siblings when named `antigravity` or `antigravity-cli`) |
+| `AGY_CONTEXT_DATA_DIR` / `PLUGIN_DATA` | `~/.gemini/antigravity/plugin_data/agy-context` | Override plugin data dir (`index.sqlite`, `guard.sqlite`, `reanchor.local.md`) |
+| `AGY_CONTEXT_CACHE_MAX_MB` | `256` | Max `index.sqlite` footprint in MiB before LRU step pruning (`0` disables) |
+| `AGY_CONTEXT_GUARD_BUDGET_MS` | configurable | `PreInvocation` guard hook budget in milliseconds (bounded by an internal safety cap; fails open `{}` on timeout) |
+| `AGY_CONTEXT_NO_NOTIFY` | unset | Set `'1'` to disable macOS desktop notifications |
+| `AGY_CONTEXT_EMBEDDING_ENDPOINT` | unset (disabled) | Local embedding endpoint (e.g., `http://127.0.0.1:11434/api/embeddings`) |
+| `AGY_CONTEXT_EMBEDDING_MODEL` | unset | Embedding model name (e.g., `nomic-embed-text`) |
+| `AGY_CONTEXT_EMBEDDING_API_KEY` | unset | Optional bearer token read from env only (never persisted) |
+| `AGY_CONTEXT_EMBEDDING_TIMEOUT_MS` | configurable | Request timeout for local embedding calls (ms) |
+| `AGY_CONTEXT_ALLOW_REMOTE_EMBEDDING` | unset | Set `'1'` to explicitly allow non-loopback embedding endpoints |
 
-> On Windows, POSIX mode bits are no-ops and standard OS user-profile ACLs govern access to `%USERPROFILE%\.gemini\antigravity\plugin_data\agy-transcript-search\`.
+### Loopback Semantic Setup Examples
 
-**Environment Variable Overrides**:
-- `AGY_TRANSCRIPT_SEARCH_BRAIN_DIR`: explicit override for the `brain/` root directory.
-- `AGY_TRANSCRIPT_SEARCH_DATA_DIR` (or `PLUGIN_DATA`): explicit override for the plugin data directory (`cache/` lives inside it).
-- `ANTIGRAVITY_APP_DATA_DIR`: overrides the base Antigravity app data directory (default `~/.gemini/antigravity`).
-- `AGY_TRANSCRIPT_CACHE_MAX_MB`: overrides the LRU cache disk limit in MiB (default `256`; `0` disables byte cap).
-- `AGY_TRANSCRIPT_CACHE_MAX_FILES`: overrides the LRU cache database count limit (default `100`; `0` disables file count cap).
+**Ollama (Recommended Local Setup):**
 
-### Security Commitments
+```bash
+export AGY_CONTEXT_EMBEDDING_ENDPOINT="http://127.0.0.1:11434/api/embeddings"
+export AGY_CONTEXT_EMBEDDING_MODEL="nomic-embed-text"
+```
 
-- **Path Traversal & Symlink Containment**: Rejects `/`, `\`, `..`, `%`, `:`, whitespace, NUL bytes, leading/trailing `.`, Windows reserved device names (`CON`/`NUL`/`COM1`, etc.), and >128-char IDs; walks `<conversation_id>/.system_generated/logs` segment by segment with `lstatSync()` binding directory `dev`/`ino` identities and exact `realpathSync` containment inside `brain/`; opens with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat` `dev`/`ino` verification on POSIX (preventing symlinks and FIFO/named-pipe blocking; on Windows, where `O_NOFOLLOW`/`O_NONBLOCK` are absent, narrows reparse-point TOCTOU via pre-open `lstatSync`, exact `realpathSync`, and post-open `lstatSync`/`fstatSync` `dev`/`ino` re-verification), and blocks `cache/` from overlapping `brain/`.
-- **Zero Outbound Network & Zero Credential Access**: Local stdio JSON-RPC only; never opens listening sockets, makes external requests, or reads OAuth tokens, API keys, or OS keychains.
-- **Owner-Only Cache Permissions**: Enforces `0o700` on `cache/` and `0o600` on `.sqlite`, `.sqlite-wal`, and `.sqlite-shm` on POSIX systems.
+**OpenAI-Compatible Local Server (e.g., `llama.cpp`):**
+
+```bash
+export AGY_CONTEXT_EMBEDDING_ENDPOINT="http://127.0.0.1:8080/v1/embeddings"
+export AGY_CONTEXT_EMBEDDING_MODEL="bge-m3"
+```
+
+> To customize the trailing Section 5 post-compaction note locally without modifying repository files, place a regular non-symlink file (`<= 2048` bytes) at `<dataDir>/reanchor.local.md`. It is preserved across `uninstall.mjs --purge-data` unless `--purge-local-override` is passed.
 
 ---
 
-## Installation, Verification & Clean Uninstall
+## Migration from v1, Installation & Verification
 
-### Install
+### Install & Migrate from `agy-transcript-search` + `agy-context-guard`
 
 ```bash
-git clone https://github.com/liangsiweiethan-wq/agy-transcript-search.git
-cd agy-transcript-search
+git clone https://github.com/liangsiweiethan-wq/agy-context.git
+cd agy-context
+
+# Clean install to ~/.gemini/config/plugins/agy-context/
 node scripts/install.mjs
+
+# Upgrade from v1 and safely retire verified legacy plugin directories (never modifies config.json)
+node scripts/install.mjs --retire-legacy
 ```
 
-The installer checks Node.js ≥ 22.17.0 and `node:sqlite` FTS5 availability, stages runtime files into a temporary sibling directory, verifies `plugin.json`, `mcp_config.json` (all 4 `eager: true` tools), and all runtime modules, re-verifies target ownership around the swap, and atomically swaps into `~/.gemini/config/plugins/agy-transcript-search/` — verifying the installed target before deleting the backup and rolling back on failure (excluding `.git/`, `.github/`, `test/`, `scripts/`, `node_modules/`, symlinks, and any `.jsonl`/`.sqlite*`/`.db` artifacts). Supports `--target-dir <dir>` or `npm run install-plugin`.
+- `--retire-legacy` verifies ownership and removes legacy `agy-transcript-search` and `agy-context-guard` plugin directories without touching Antigravity `config.json`.
+- `guard.sqlite` transparently migrates legacy `<dataDir>/state/<cid>.json` records on first access, and rehydration deduplication recognizes both v1 and v2 markers.
+- Per-conversation v1 `<dataDir>/cache/*.sqlite` files are superseded by unified `<dataDir>/index.sqlite`.
 
-### Verification Commands
-
-```bash
-npm run check          # Syntax check all .mjs modules (node --check)
-npm test               # Run unit & stdio MCP E2E tests
-npm run privacy-check  # Scan for personal paths, secrets, unsafe calls & valid manifest
-```
-
-### Clean Uninstall
+### Diagnostics, Checks & Uninstall
 
 ```bash
-# Remove installed plugin files (preserves local cache)
+# Read-only diagnostics (Node version, FTS5/auto_vacuum, Desktop+CLI counts, DB sizes, semantic & local override status)
+node src/mcp/server.mjs --doctor
+node scripts/install.mjs --doctor
+
+# Developer verification suite
+npm run check          # scripts/verify-sync.mjs: syntax, version parity, 4-tool sync, <=400-line cap
+npm test               # Run all 8 test files / 9 test suites (zero external deps)
+npm run privacy-check  # Scan for personal paths, UUIDs, secrets, unsafe sinks, and local leakage
+
+# Uninstall plugin files (preserves SQLite databases and reanchor.local.md)
 node scripts/uninstall.mjs
 
-# Remove installed plugin files AND safely purge plugin cache/*.sqlite* (removes empty cache/ and dataDir while preserving unrelated files)
+# Uninstall and remove index.sqlite* + guard.sqlite* (still preserves reanchor.local.md; pass --data-dir <dir> if a custom AGY_CONTEXT_DATA_DIR/PLUGIN_DATA folder basename is not agy-context)
 node scripts/uninstall.mjs --purge-data
-```
 
-The uninstaller verifies target directory ownership (`.git` absent and `plugin.json` matches `agy-transcript-search`) before removal. Supports `--target-dir <dir>` and `--data-dir <dir>`.
+# Also remove reanchor.local.md
+node scripts/uninstall.mjs --purge-data --purge-local-override
+```
 
 ---
 

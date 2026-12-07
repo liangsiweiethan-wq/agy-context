@@ -1,24 +1,24 @@
 {
   "mcpServers": {
-    "fts": {
+    "ctx": {
       "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/src/mcp-server.mjs"
+        "${PLUGIN_ROOT}/src/mcp/server.mjs"
       ],
       "env": {
-        "AGY_TRANSCRIPT_SEARCH_DATA_DIR": "${PLUGIN_DATA}"
+        "AGY_CONTEXT_DATA_DIR": "${PLUGIN_DATA}"
       },
       "tools": {
-        "transcript_search": {
+        "ctx_sessions": {
           "eager": true
         },
-        "transcript_read_steps": {
+        "ctx_search": {
           "eager": true
         },
-        "transcript_timeline": {
+        "ctx_read": {
           "eager": true
         },
-        "transcript_list_sessions": {
+        "ctx_timeline": {
           "eager": true
         }
       }

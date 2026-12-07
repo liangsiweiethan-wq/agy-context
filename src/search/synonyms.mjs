@@ -196,9 +196,7 @@ export function expandTermSynonyms(term, maxAlts = MAX_SYNONYMS_PER_TERM) {
     ? CJK_INDEX.get(trimmed)
     : LATIN_INDEX.get(inputLower);
 
-  if (!clusters || clusters.length === 0) {
-    return [];
-  }
+  if (!clusters || clusters.length === 0) return [];
 
   const out = [];
   const seenCjk = new Set();
@@ -223,9 +221,7 @@ export function expandTermSynonyms(term, maxAlts = MAX_SYNONYMS_PER_TERM) {
       }
 
       out.push(candidate);
-      if (out.length >= cap) {
-        return out;
-      }
+      if (out.length >= cap) return out;
     }
   }
 

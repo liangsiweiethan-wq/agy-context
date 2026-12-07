@@ -1,0 +1,8 @@
+# Development Guardrails
+
+1. **Module Size Budget**: Keep every `src/**/*.mjs` module concise and single-purpose. Target <= 350 lines per file; hard cap <= 400 lines (enforced by `npm run check` via `scripts/verify-sync.mjs`).
+2. **Zero Third-Party Dependencies**: `package.json` must declare zero `dependencies` and zero `devDependencies`. Use Node.js >= 22.17.0 built-ins only (`node:sqlite`, `node:worker_threads`, `node:fs`, `node:path`, `node:crypto`, `node:os`, `node:url`, built-in `fetch`).
+3. **Anti-Overdefense**: Do not add speculative fallbacks, silent empty catches that mask real errors, duplicated validation blocks, or defensive workarounds for unreachable states. Keep guard hook fail-open behavior strictly at the CLI entrypoint boundary (`src/guard/cli.mjs`) as specified.
+4. **Single-Source Version & Manifest Sync**: `package.json` is the single source of truth for the plugin version (`src/core/config.mjs` reads it dynamically). `package.json`, `plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, `skills/context-recovery/SKILL.md`, and `TOOL_DEFINITIONS` must pass `npm run check` (`scripts/verify-sync.mjs`) on every change.
+5. **Privacy & Isolation**: Never commit real user paths, real UUIDs, non-placeholder emails, personal re-anchor or prompt text, or `.jsonl`/`.sqlite*`/`.db` artifacts (`npm run privacy-check`).
+6. **Release Gate**: Never create or push an immutable release tag until the PR is reviewed and all 9/9 CI matrix jobs (`ubuntu-latest`, `macos-latest`, `windows-latest` × Node `22.17.0`, `22`, `24`) pass, AND both independent Claude and GPT review audits have completed with zero unresolved blockers.
