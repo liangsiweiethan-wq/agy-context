@@ -160,6 +160,16 @@ export function runGuardHook(rawInput, env = process.env, deps = {}) {
       updated_at: new Date().toISOString(),
     };
 
+    const sawCompactionOrStop = Boolean(
+      prevState && (
+        prevState.compaction_count > 0
+        || prevState.last_checkpoint !== null
+        || prevState.last_notice?.sweet_spot_stop_sent
+        || prevState.last_notice?.kind === 'rehydrate'
+        || prevState.last_notice?.kind === 'watermark'
+      ),
+    ) || scan.compaction_count > 0 || scan.latest_cp !== null;
+
     const isRealRebuild = Boolean(prevState?.prefix_sha256) && scan.rebuilt;
     const hasFreshCp = scan.latest_cp !== null
       && (scan.latest_cp !== prevCp || isRealRebuild)
@@ -186,7 +196,7 @@ export function runGuardHook(rawInput, env = process.env, deps = {}) {
           const body = `已回填 ${rehyd.kept}/${rehyd.total} 条压缩前指令（${kb} KB）并注入状态重锚。${buildMultiCompactionNotice(scan.compaction_count)}`;
           nextState.last_notice = {
             kind: 'rehydrate', at: new Date().toISOString(), checkpoint: scan.latest_cp,
-            compaction_count: scan.compaction_count, subtitle, body,
+            compaction_count: scan.compaction_count, subtitle, body, sweet_spot_stop_sent: true,
           };
           const claim = claimGuardCheckpoint(db, cid, scan.latest_cp, nextState, {
             ...casOpts, allowReset: isRealRebuild || Boolean(prevState?.from_legacy),
@@ -217,12 +227,16 @@ export function runGuardHook(rawInput, env = process.env, deps = {}) {
         nextState.warned_tier = matchedTier.tier;
         const { subtitle, body } = matchedTier.buildNotice(scan.active_tokens, scan.compaction_count);
         watermarkNotice = { subtitle, body };
-        shouldInjectSweetSpotStop = prevWarnedTier === 0 && matchedTier.tier >= 1 && nextState.compaction_count === 0;
+        shouldInjectSweetSpotStop = !sawCompactionOrStop && prevWarnedTier === 0 && matchedTier.tier >= 1 && nextState.compaction_count === 0;
         nextState.last_notice = {
           kind: 'watermark', at: new Date().toISOString(), tier: matchedTier.tier,
           active_tokens: scan.active_tokens, compaction_count: scan.compaction_count, subtitle, body,
+          ...(sawCompactionOrStop || shouldInjectSweetSpotStop ? { sweet_spot_stop_sent: true } : {}),
         };
       }
+    }
+    if (!watermarkNotice && sawCompactionOrStop && !nextState.last_notice?.sweet_spot_stop_sent) {
+      nextState.last_notice = { ...(nextState.last_notice || { kind: 'guard-latch' }), sweet_spot_stop_sent: true };
     }
 
     if (scan.unchanged && prevState && !prevState.from_legacy && !watermarkNotice) return {};

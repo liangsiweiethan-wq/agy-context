@@ -45,6 +45,7 @@ describe('guard watermark notices, multi-compaction alerts & legacy state migrat
     assert.equal(first150k.injectSteps?.length, 1);
     assertNoMetadata(first150k);
     assert.ok(first150k.injectSteps[0].systemMessage.systemMessage.includes('150k+'));
+    assert.ok(first150k.injectSteps[0].systemMessage.systemMessage.includes('仅当当前任务允许写入时落盘'));
     assert.ok(first150k.injectSteps[0].systemMessage.systemMessage.includes('/compact'));
     assert.equal(spy.notices.length, 1);
     assert.ok(spy.notices[0].subtitle.includes('155k'));
@@ -74,6 +75,18 @@ describe('guard watermark notices, multi-compaction alerts & legacy state migrat
     assert.deepEqual(runGuardHook(payload, env, spy.deps), {});
     assert.equal(spy.notices.length, 5);
     assert.ok(spy.notices[4].subtitle.includes('155k'));
+
+    // Truncate/rewrite transcript after CHECKPOINT (no CHECKPOINT in rewritten file):
+    // lifetime latch must still prevent repeating the 150k stop prompt, while desktop notices still work.
+    writeFileSync(tpath, '', 'utf8');
+    assert.deepEqual(runGuardHook(payload, env, spy.deps), {});
+    writeJsonl(tpath, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\npost-cp wipe\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 160000 },
+    ]);
+    assert.deepEqual(runGuardHook(payload, env, spy.deps), {});
+    assert.equal(spy.notices.length, 6);
+    assert.ok(spy.notices[5].subtitle.includes('165k'));
 
     const tDirect = join(brainDir, 'cid-direct280k', '.system_generated', 'logs', 'transcript.jsonl');
     const payloadDirect = JSON.stringify({ conversationId: 'cid-direct280k', transcriptPath: tDirect });

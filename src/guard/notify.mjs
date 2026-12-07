@@ -11,7 +11,7 @@ export function buildSweetSpotStopPrompt(activeTokens) {
   const k = Math.max(150, Math.round((Number(activeTokens) || 150_000) / 1000));
   return [
     `[AGY-CONTEXT WATERMARK | active_tokens=~${k}k | compactions=0]`,
-    '当前上下文已进入 150k+ 缓存甜点区边界。为锁住前缀缓存命中率并防止长对话劣化：请收尾当前最小动作，立即把进度/改动路径/验证结果与待办落盘并停手，建议用户新开会话或执行 `/compact 保留当前目标、关键约束、已改文件路径与待办`（本提示仅在首次跨过 150k 且未压缩前触发一次）。',
+    '当前上下文已进入 150k+ 缓存甜点区边界。为锁住前缀缓存命中率并防止长对话劣化：请收尾当前最小动作，在当前回复中汇总进度/改动路径/验证结果与待办（仅当当前任务允许写入时落盘）并停手，建议用户新开会话或执行 `/compact 保留当前目标、关键约束、已改文件路径与待办`（本提示仅在首次跨过 150k 且未压缩前触发一次）。',
   ].join('\n');
 }
 
