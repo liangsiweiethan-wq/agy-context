@@ -44,7 +44,7 @@ export const TOOL_DEFINITIONS = [
         conversation_id: { type: 'string', description: 'Target conversation_id, or "*" for recent cross-session search.' },
         conversation_ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 15, description: 'Batch 1..15 conversation IDs (mutually exclusive with conversation_id).' },
         query: { type: 'string', minLength: 1, description: 'Search query (FTS5/semantic text, or regex when mode="regex").' },
-        mode: { type: 'string', enum: ['fts', 'regex', 'semantic', 'hybrid'], default: 'fts', description: 'Search strategy.' },
+        mode: { type: 'string', enum: ['fts', 'regex', 'semantic', 'hybrid'], description: 'Search strategy (defaults to "hybrid" when local embeddings are configured, else "fts").' },
         expand: { type: 'boolean', default: true, description: 'Enable CJK<->EN synonym expansion and relaxation (FTS).' },
         include_system: { type: 'boolean', default: false, description: 'Include system, checkpoint, and rehydrate noise steps.' },
         role: ROLE_PROP,
@@ -220,7 +220,8 @@ function validateSearchTarget(args) {
 async function validateAndRunSearch(args, opts) {
   assertAllowedKeys(args, ALLOWED_KEYS.ctx_search);
   const targetParams = validateSearchTarget(args);
-  const mode = assertEnum(args.mode, 'mode', VALID_MODES, 'fts');
+  const hasMode = args.mode !== undefined;
+  const mode = hasMode ? assertEnum(args.mode, 'mode', VALID_MODES, 'fts') : undefined;
   if (typeof args.query !== 'string' || args.query.trim().length === 0) throw makeCodedError(mode === 'regex' ? 'Invalid regex: pattern must be a non-empty string' : 'query must be a non-empty string', mode === 'regex' ? 'INVALID_REGEX' : 'INVALID_ARGUMENT');
   if (mode === 'regex') compileSafeRegex(args.query);
   else assertString(args.query, 'query', MAX_QUERY_CHARS);
@@ -228,7 +229,7 @@ async function validateAndRunSearch(args, opts) {
   return searchTranscripts({
     ...targetParams,
     query: args.query,
-    mode,
+    ...(hasMode ? { mode } : {}),
     expand: assertBool(args.expand, 'expand', true),
     include_system: assertBool(args.include_system, 'include_system', false),
     role: assertEnum(args.role, 'role', VALID_ROLES, 'all'),

@@ -126,14 +126,17 @@ function hitKey(hit) {
 
 /**
  * Fuse ordered FTS5 and semantic candidate lists via Reciprocal Rank Fusion (RRF).
- * Returns merged candidates sorted by descending RRF score with normalized relNorm.
+ * Supports optional weights and top-rank bonus so exact #1 matches stay prominent.
  */
-export function fuseWithRrf(ftsHits = [], semanticHits = [], k = 60) {
+export function fuseWithRrf(ftsHits = [], semanticHits = [], k = 60, opts = {}) {
   const safeK = Number.isFinite(k) && k > 0 ? k : 60;
+  const ftsWeight = Number.isFinite(opts?.ftsWeight) && opts.ftsWeight >= 0 ? opts.ftsWeight : 1;
+  const semanticWeight = Number.isFinite(opts?.semanticWeight) && opts.semanticWeight >= 0 ? opts.semanticWeight : 1;
+  const topRankBonus = opts?.topRankBonus !== false;
   const map = new Map();
 
-  const ingestList = (list, kind) => {
-    if (!Array.isArray(list)) return;
+  const ingestList = (list, kind, weight) => {
+    if (!Array.isArray(list) || weight <= 0) return;
     const seenInList = new Set();
     for (let i = 0; i < list.length; i += 1) {
       const hit = list[i];
@@ -142,7 +145,7 @@ export function fuseWithRrf(ftsHits = [], semanticHits = [], k = 60) {
       if (seenInList.has(key)) continue;
       seenInList.add(key);
 
-      const contrib = 1 / (safeK + i + 1);
+      const contrib = weight / (safeK + i + 1);
       const existing = map.get(key);
       if (!existing) {
         map.set(key, {
@@ -159,17 +162,26 @@ export function fuseWithRrf(ftsHits = [], semanticHits = [], k = 60) {
           if (hit.matchedBranches !== undefined) existing.matchedBranches = hit.matchedBranches;
         } else {
           existing.semantic_rank = i;
+          if (typeof hit.semantic_score === 'number') existing.semantic_score = hit.semantic_score;
           if (!existing.snippet && hit.snippet) existing.snippet = hit.snippet;
         }
       }
     }
   };
 
-  ingestList(ftsHits, 'fts');
-  ingestList(semanticHits, 'semantic');
+  ingestList(ftsHits, 'fts', ftsWeight);
+  ingestList(semanticHits, 'semantic', semanticWeight);
 
   const merged = Array.from(map.values());
   if (merged.length === 0) return [];
+
+  if (topRankBonus) {
+    for (const entry of merged) {
+      const bestRank = Math.min(entry.fts_rank, entry.semantic_rank);
+      if (bestRank === 0) entry.rrf_score += 0.05;
+      else if (bestRank <= 2) entry.rrf_score += 0.02;
+    }
+  }
 
   merged.sort((a, b) => {
     if (b.rrf_score !== a.rrf_score) return b.rrf_score - a.rrf_score;
@@ -247,6 +259,7 @@ export function rankCandidates(candidates, { sort = 'hybrid', limit = 8, is_cros
     type: item.type,
     chars: Number(item.chars ?? 0),
     score,
+    ...(typeof item.semantic_score === 'number' ? { semantic_score: item.semantic_score } : {}),
     snippet: item.snippet ?? '',
     files: Array.isArray(item.files) ? item.files : [],
   }));

@@ -3,16 +3,18 @@ import { VALID_SOURCES, makeCodedError } from '../core/config.mjs';
 import { prepareWrite } from '../core/sqlite.mjs';
 import { appendCommonSqlFilters, makeSnippet, safeParseFilesJson, safeSlice } from '../search/rank.mjs';
 import { extractHighlightTerms } from '../search/tokenizer.mjs';
-import { embedTexts, resolveSemanticConfig } from './provider.mjs';
+import { embedQueryText, embedTexts, resolveSemanticConfig } from './provider.mjs';
+import { makeQueryCacheKey, setCachedQueryVector } from './query-cache.mjs';
 
 const EMBED_BATCH_SIZE = 16;
 const TEXT_FETCH_CHUNK_SIZE = 50;
 const TEXT_FETCH_CHUNK_CHARS = 500_000;
-const MAX_STEP_EMBED_CHARS = 2000;
+export const MAX_STEP_EMBED_CHARS = 2000;
 const MAX_SEMANTIC_CANDIDATE_ROWS = 2000;
 const MAX_SEMANTIC_SCAN_CHARS = 2_000_000;
+const HYBRID_INLINE_MIN_REMAINING_MS = 800;
 
-const sha256Hex = (text) => createHash('sha256').update(typeof text === 'string' ? text : '', 'utf8').digest('hex');
+export const sha256Hex = (text) => createHash('sha256').update(typeof text === 'string' ? text : '', 'utf8').digest('hex');
 
 const appendSourceCond = (conditions, params, source, alias = 's') => {
   if (source !== 'all') {
@@ -76,7 +78,7 @@ export function cosineSimilarity(a, b) {
 
 const matchesSessionGen = (live, exp, source) => Boolean(live && (source === 'all' || live.source_root === source) && (!exp?.sourceRoot || (live.source_root === exp.sourceRoot && live.source_file === exp.sourceFile && (!exp.sourceDev || (live.source_dev === exp.sourceDev && live.source_ino === exp.sourceIno && Number(live.indexed_offset) === Number(exp.indexedOffset) && live.prefix_sha256 === exp.prefixSha256)))));
 
-function upsertStepEmbeddings(db, items, vectors, model, dims, source = 'all', endpointScope = '', sessionMetaById = null) {
+export function upsertStepEmbeddings(db, items, vectors, model, dims, source = 'all', endpointScope = '', sessionMetaById = null) {
   const persistedIds = new Set();
   db.exec('BEGIN IMMEDIATE;');
   try {
@@ -104,13 +106,14 @@ function upsertStepEmbeddings(db, items, vectors, model, dims, source = 'all', e
   } catch (err) { try { db.exec('ROLLBACK;'); } catch { /* ignore */ } throw err; }
 }
 
-function normalizeEndpointScope(endpoint) {
-  try { const u = new URL(endpoint); return sha256Hex(`${u.origin}${u.pathname}${u.search}`); }
-  catch { return endpoint ? sha256Hex(String(endpoint)) : ''; }
+export function normalizeEndpointScope(endpoint, dimensions = null) {
+  const suffix = Number.isInteger(dimensions) ? `#dims=${dimensions}` : '';
+  try { const u = new URL(endpoint); return sha256Hex(`${u.origin}${u.pathname}${u.search}${suffix}`); }
+  catch { return endpoint ? sha256Hex(`${String(endpoint)}${suffix}`) : ''; }
 }
 
-function ensureEndpointCacheScope(db, model, endpoint) {
-  const scopeVal = normalizeEndpointScope(endpoint);
+export function ensureEndpointCacheScope(db, model, endpoint, dimensions = null) {
+  const scopeVal = normalizeEndpointScope(endpoint, dimensions);
   if (!scopeVal) return '';
   const key = `embedding_endpoint:${model}`;
   const cur = db.prepare('SELECT value FROM meta WHERE key = ?').get(key)?.value ?? null;
@@ -128,11 +131,12 @@ function ensureEndpointCacheScope(db, model, endpoint) {
   }
 }
 
-function loadCandidateMeta(db, ids, { role, source, includeSystem, afterStep, beforeStep }, model, queryDims) {
+function loadCandidateMeta(db, ids, { role, source, includeSystem, afterStep, beforeStep, hybridMode = false }, model, queryDims) {
   const conditions = [`s.conversation_id IN (${ids.map(() => '?').join(', ')})`];
   const filterParams = [...ids];
   appendCommonSqlFilters(conditions, filterParams, { role, includeSystem, afterStep, beforeStep }, 's');
   appendSourceCond(conditions, filterParams, source, 's');
+  if (hybridMode && role === 'all' && !includeSystem) conditions.push("(s.type IN ('USER_INPUT', 'PLANNER_RESPONSE', 'ERROR_MESSAGE') OR se.vec IS NOT NULL)");
 
   const stmt = db.prepare(
     `SELECT s.id, s.conversation_id, s.step_index, s.source, s.type, s.created_at,
@@ -275,25 +279,35 @@ export async function searchSemanticCandidates(db, targetConversationIds, queryT
   const role = opts.role ?? 'all', includeSystem = Boolean(opts.includeSystem ?? opts.include_system);
   const afterStep = opts.afterStep ?? opts.after_step ?? null, beforeStep = opts.beforeStep ?? opts.before_step ?? null;
   const sessionMetaById = opts.sessionMetaById instanceof Map ? opts.sessionMetaById : null;
+  const hybridMode = Boolean(opts.hybridMode);
+  const maxInlineBatches = Number.isInteger(opts.maxInlineBatches) ? opts.maxInlineBatches : (hybridMode ? 2 : Infinity);
+  const minScore = Number.isFinite(opts.minScore) ? opts.minScore : (config.min_score ?? 0);
 
-  let queryRawVec;
+  let queryVec, queryFromCache = false;
   try {
-    [queryRawVec] = await embedTexts([queryText], config, deadlineAt);
+    const qRes = await embedQueryText(queryText, config, deadlineAt, { bypassCache: opts.bypassQueryCache });
+    queryVec = qRes.vec; queryFromCache = qRes.fromCache;
   } catch (err) {
-    if (err?.code === 'EMBEDDING_TIMEOUT' || (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt)) return { candidates: [], total_matches: 0, partial: true, executed_ids: [] };
+    if (err?.code === 'EMBEDDING_TIMEOUT' || (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt)) {
+      return { candidates: [], total_matches: 0, partial: true, timed_out: true, executed_ids: [] };
+    }
     throw err;
   }
-  const queryVec = new Float32Array(queryRawVec), queryDims = queryVec.length, endpointScope = ensureEndpointCacheScope(db, config.model, config.endpoint);
-  let { metaRows, vectorByStepId, partial, hasMissing, scopeChanged, missingLoaded, activeIds } = loadScopedCandidates(db, ids, { role, source, includeSystem, afterStep, beforeStep }, config.model, queryDims, endpointScope, sessionMetaById);
+  const queryDims = queryVec.length, endpointScope = ensureEndpointCacheScope(db, config.model, config.endpoint, config.dimensions);
+  let { metaRows, vectorByStepId, partial, hasMissing, scopeChanged, missingLoaded, activeIds } = loadScopedCandidates(db, ids, { role, source, includeSystem, afterStep, beforeStep, hybridMode }, config.model, queryDims, endpointScope, sessionMetaById);
   if (scopeChanged || activeIds.length === 0) return { candidates: [], total_matches: 0, partial: true, executed_ids: [] };
 
-  let rawShaById = new Map(), didAsyncEmbed = false;
+  let rawShaById = new Map(), didAsyncEmbed = false, newlyEmbedded = 0, uncachedSkipped = 0;
   if (hasMissing && missingLoaded) {
     rawShaById = missingLoaded.rawShaById;
     if (missingLoaded.charCapHit) { partial = true; metaRows = metaRows.filter((r) => missingLoaded.keptIds.has(r.id)); }
-    const missingRows = missingLoaded.missingRows;
-    for (let i = 0; i < missingRows.length; i += EMBED_BATCH_SIZE) {
-      if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) { partial = true; break; }
+    const missingRows = hybridMode && role === 'all' ? missingLoaded.missingRows.filter((m) => m.row?.type !== 'GENERIC') : missingLoaded.missingRows;
+    if (missingRows.length < missingLoaded.missingRows.length) uncachedSkipped += missingLoaded.missingRows.length - missingRows.length;
+    for (let i = 0, batchIdx = 0; i < missingRows.length; i += EMBED_BATCH_SIZE, batchIdx += 1) {
+      const remMs = Number.isFinite(deadlineAt) ? deadlineAt - Date.now() : Infinity;
+      if (batchIdx >= maxInlineBatches || remMs <= 0 || (hybridMode && remMs < HYBRID_INLINE_MIN_REMAINING_MS)) {
+        uncachedSkipped += missingRows.length - i; partial = true; break;
+      }
       const batch = missingRows.slice(i, i + EMBED_BATCH_SIZE);
       let vecs;
       try {
@@ -312,19 +326,21 @@ export async function searchSemanticCandidates(db, targetConversationIds, queryT
       if (validItems.length > 0) {
         const up = upsertStepEmbeddings(db, validItems, validVecs, config.model, queryDims, source, endpointScope, sessionMetaById);
         if (up.scopeChanged) { partial = true; break; }
+        newlyEmbedded += up.persistedIds.size;
         for (let j = 0; j < validItems.length; j += 1) if (up.persistedIds.has(validItems[j].row.id)) vectorByStepId.set(validItems[j].row.id, validVecs[j]);
       }
     }
   }
 
-  const scored = [];
+  let scored = [];
   for (const row of metaRows) {
     const vec = vectorByStepId.get(row.id);
     if (!vec) continue;
     const sim = cosineSimilarity(queryVec, vec);
-    if (sim > 0) scored.push({ row, sim });
+    if (sim > 0 && sim >= minScore) scored.push({ row, sim });
   }
   scored.sort((a, b) => (b.sim !== a.sim ? b.sim - a.sim : Number(b.row.step_index) - Number(a.row.step_index)));
+  if (hybridMode) scored = scored.slice(0, Math.max((opts.limit ?? 8) * 6, 48));
 
   let snippetById = new Map();
   if (scored.length > 0) {
@@ -356,5 +372,8 @@ export async function searchSemanticCandidates(db, targetConversationIds, queryT
     });
   }
 
-  return { candidates, total_matches: candidates.length, partial, executed_ids: activeIds };
+  if (!queryFromCache && !opts.bypassQueryCache) {
+    setCachedQueryVector(makeQueryCacheKey(config, queryText), queryVec);
+  }
+  return { candidates, total_matches: candidates.length, partial, timed_out: false, executed_ids: activeIds, newly_embedded: newlyEmbedded, uncached_skipped: uncachedSkipped };
 }

@@ -70,16 +70,16 @@
 ### 3. PreInvocation 上下文守护 Hook（`guard.sqlite`）
 
 - **完全隔离的状态库、CAS 并发认领与安全启动顺序**：`hooks.json` 按 `AGY_PLUGIN_ROOT` -> `PLUGIN_ROOT` -> `~/.gemini/config/plugins/agy-context` 顺序探测首个**绝对路径**（自动忽略相对路径与未设值）且包含 `src/guard/cli.mjs` 的目录，绝不回退到工作区 `.`（以防不可信仓库劫持）。守护 Hook 通过 `openTranscriptFileSafe` 校验配置 `brain/` 根目录归属与期望 `conversation_id` 后流式读取已校验的 fd，读写 `<dataDir>/guard.sqlite`（WAL 模式 + 共享截止时间预算 + `BEGIN IMMEDIATE` CAS 非回退 `claimGuardCheckpoint` / `saveGuardState` 与写入宽限复核，超时自动回滚并返回 `{}` 且不标记未完成检查点），与 `index.sqlite` 彻底隔离。快速会话目录探测从文件末尾最多回扫 `512 KiB` 提取最新 `approx_steps` 与 `updated_at`。
-- **低侵入压缩回水（`<= 12,000` UTF-8 字节）**：仅在检测到新鲜 `CHECKPOINT`（首次运行历史遗留间距 `> 8` 步自动跳过）时注入 `{"injectSteps":[{"systemMessage":{"systemMessage": ...}}]}`，**绝不附带 `metadata` 属性**（规避 Antigravity 2.38.0 panic），兼容识别 v1 与 v2 回水标记防重放；普通轮次直接返回 `{}` 保持 Prompt Cache 零扰动。
+- **低侵入压缩回水（`<= 12,000` UTF-8 字节）**：仅在检测到新鲜 `CHECKPOINT`（首次运行历史遗留间距 `> 8` 步自动跳过）时注入 `{"injectSteps":[{"systemMessage":{"systemMessage": ...}}]}`，**绝不附带 `metadata` 属性**（规避 Antigravity 2.38.0 panic），兼容识别 v1 与 v2 回水标记防重放；普通未压缩轮次仅在全生命周期**首次**跨过 `150k` 甜点区时注入一次温和交接停手提示（受每会话持久锁存器保护，不要求只读任务写盘），其余轮次均返回 `{}` 保持 Prompt Cache 零扰动。
 - **智能清洗、路径消毒与工作区感知**：剥离外层 XML 样板与尾部系统消息，过滤裸 `/compact`（保留带指令的 `/compact <instructions>`）与低信息短回复，折叠 `> 500` 字符长粘贴，对注入提示中的工作区与日志路径经 `sanitizeDisplayPath` 剥离 `\r`/`\n`/控制字符/ANSI 转义/双向控制符（Bidi）/零宽与不可见格式化字符/Unicode Tag 块/行段分隔符与反引号并安全截断至 260 字符内，提取编辑工具修改过的文件路径（仅输出路径），并在 touched 仓库目录查找 `AGENTS.md` / `GEMINI.md`。
-- **水位预警与连续压缩抑制**：追踪每轮 `PLANNER_RESPONSE` 活跃 token 并在 `150k` / `280k` / `400k` 档位去重触发 macOS 桌面通知（在 `CHECKPOINT` 时清零重置；CLI 会话、`AGY_CONTEXT_NO_NOTIFY=1` 与测试环境自动静默）；连续压缩 `>= 2` 次时注入 `Multi-Compaction Alert`；当历史轮次超过阈值时按预算自动精简早期时间线（保留原点 `#1` + 上次检查点前桥接摘要 + 最新轮次全文）。
+- **水位预警与连续压缩抑制**：追踪每轮 `PLANNER_RESPONSE` 活跃 token 并在 `150k` / `280k` / `400k` 档位去重触发 macOS 桌面通知（在 `CHECKPOINT` 时重置桌面通知档位；CLI 会话、`AGY_CONTEXT_NO_NOTIFY=1` 与测试环境仅静默桌面通知，不影响首次 `150k` 止损提示）；连续压缩 `>= 2` 次时注入 `Multi-Compaction Alert`；当历史轮次超过阈值时按预算自动精简早期时间线（保留原点 `#1` + 上次检查点前桥接摘要 + 最新轮次全文）。
 - **启发式分叉历史与 Section 5 锚点保护**：Antigravity 日志不含专用已校验父 ID 血缘索引；当检测到起始步号 `> 0` 时，先通过只读 `index.sqlite` 执行**启发式 SQL 目录匹配**，缺失时回退有界目录扫描（最多 4 跳），并在打开候选 fd 后严格校验目标 `max_step` 存在性、`epoch <= hopEpoch + 5000` 与非 Home 工作区兼容性后才拼接进第 1 节，且明确标注为 `heuristic pre-branch`（启发式分支前上下文）。硬截断至 12KB 时**始终完整保留**尾部 `## 5. Post-Compact State Anchor`。默认使用中性开源锚点文案，若存在合法的 `<dataDir>/reanchor.local.md`（通过 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 核验为常规非符号链接文件且 `<= 2048` 字节）则优先读取本地覆盖内容。
 - **Fail-Open 安全兜底**：子进程捕获一切异常并输出 `{}` 退出码 `0`，绝不阻塞用户提问。
 
 ### 4. 可选本地语义与混合检索（默认关闭）
 
-- 默认不发起任何网络请求。仅当配置了 `AGY_CONTEXT_EMBEDDING_ENDPOINT` 时启用 `mode: "semantic"` 与 `mode: "hybrid"`（FTS5 + 向量余弦相似度 RRF 融合，`k = 60`）；仅开启非环回远端 HTTPS 端点时，`ctx_search` 注解中的 `openWorldHint` 会切换为 `true`，且每条待向量化步骤最多截取 `2000` 字符发往所配端点。
-- 未配置端点时：`mode: "semantic"` 明确返回 `SEMANTIC_NOT_CONFIGURED`；`mode: "hybrid"` 自动优雅降级为 FTS5 检索（若已显式配置但请求失败，错误会如实向上抛出而不静默吞错）。
+- 默认不发起任何网络请求。仅当配置了 `AGY_CONTEXT_EMBEDDING_ENDPOINT`（或 `<PLUGIN_DATA>/config.local.json`）时启用本地向量检索：省略 `mode` 时自动选择 `hybrid`（FTS5 + 余弦相似度 RRF 融合 + 首名加权，`k = 60`）；仅开启非环回远端 HTTPS 端点时，`ctx_search` 注解中的 `openWorldHint` 会切换为 `true`，且每条待向量化步骤最多截取 `2000` 字符发往所配端点。
+- 未配置端点时：省略 `mode` 默认走 `fts`；`mode: "semantic"` 明确返回 `SEMANTIC_NOT_CONFIGURED`；`mode: "hybrid"` 自动降级为 FTS5 检索。若已配置端点但请求超时或暂时不可达，混合检索会回退到 FTS5 并在结果中返回 `semantic_degraded: true` 与 `semantic_error`。
 - **严格环回 SSRF 守卫与环回 IP 固定**：仅允许 `http:` / `https:` 协议且主机名为 `127.0.0.1`、`::1`、`[::1]` 或 `localhost`；对环回主机在统一 `deadlineAt` 预算内解析 DNS/IP 确认全部地址为环回地址后通过 `node:http`/`node:https` 直连已校验 IP 并保留 `Host` 头（防御环回 DNS rebinding/TOCTOU），显式拒绝 3xx 重定向（`EMBEDDING_REQUEST_FAILED`）并封顶响应体 `2 MiB`；除非显式设置 `AGY_CONTEXT_ALLOW_REMOTE_EMBEDDING=1`（远端仅放行 `https:`，不走环回 IP 固定，若为 `http:` 则抛出 `REMOTE_HTTPS_REQUIRED`），一律阻止非环回请求（`REMOTE_EMBEDDING_BLOCKED`）。
 - 兼容 **OpenAI `/v1/embeddings`** 与 **Ollama `/api/embeddings`（或 `/api/embed`）** 响应格式，单次语义候选扫描严格封顶 `2000` 条记录与 `2,000,000` 字符硬上限（不豁免超长首行，按 SQLite BLOB 字节与 `\0` 安全长度双重核算，超限标记 `partial: true`），向量以 `Float32Array` BLOB 持久化缓存在 `index.sqlite` 的 `step_embeddings` 表中（在 `meta['embedding_endpoint:<model>']` 记录归一化 `origin + pathname + search` 的 SHA-256 摘要，切换同一模型的主机/路径/查询参数时自动清空旧向量而不落盘查询明文，并在读快照与 `BEGIN IMMEDIATE` 写回阶段原子复核作用域、步骤身份与 `raw_text` SHA-256）。
 
@@ -113,7 +113,7 @@
 | `conversation_id` | `string` | 是* | — | 目标会话 ID，或 `"*"` 执行跨近期会话检索 |
 | `conversation_ids` | `string[]` | 是* | — | 批量目标会话 ID 数组（`1`–`15` 个；与 `conversation_id` 二选一） |
 | `query` | `string` | 是 | — | 检索关键词（支持 CJK/EN/独立大写 `OR`、正则或语义文本） |
-| `mode` | `string` | 否 | `"fts"` | `"fts"` \| `"regex"` \| `"semantic"` \| `"hybrid"` |
+| `mode` | `string` | 否 | 配向量时自动 `"hybrid"`，否则 `"fts"` | `"fts"` \| `"regex"` \| `"semantic"` \| `"hybrid"` |
 | `expand` | `boolean` | 否 | `true` | FTS 模式下是否在 0 命中时启用 3 阶段同义词扩展与放宽 |
 | `include_system` | `boolean` | 否 | `false` | 是否包含 `is_noise = 1` 系统/检查点/回水步骤 |
 | `role` | `string` | 否 | `"all"` | `"all"` \| `"user"` \| `"assistant"` \| `"error"` \| `"tool"` \| `"system"` |
@@ -199,7 +199,7 @@ export AGY_CONTEXT_EMBEDDING_ENDPOINT="http://127.0.0.1:8080/v1/embeddings"
 export AGY_CONTEXT_EMBEDDING_MODEL="bge-m3"
 ```
 
-> 可选持久化配置：也可在 `<PLUGIN_DATA>/config.local.json` 中配置非敏感语义参数（`embeddingEndpoint`、`embeddingModel`、`embeddingTimeoutMs`、`allowRemoteEmbedding`），环境变量优先级更高，且插件升级或重装会保留该文件；API Key（`AGY_CONTEXT_EMBEDDING_API_KEY`）仅支持从环境变量读取，不会从本地配置文件加载。
+> 可选持久化配置：也可在 `<PLUGIN_DATA>/config.local.json` 中配置非敏感参数（`embeddingEndpoint`、`embeddingModel`、`embeddingDimensions`、`embeddingQueryInstruction`、`embeddingMinScore`、`defaultSearchMode`、`embeddingTimeoutMs`、`allowRemoteEmbedding`、`cacheMaxMb`），环境变量优先级更高，且插件升级或重装会保留该文件；API Key（`AGY_CONTEXT_EMBEDDING_API_KEY`）仅支持从环境变量读取，不会从本地配置文件加载。可用 `npm run warmup-embeddings -- --recent 50` 提前预热最近会话向量缓存。
 > 若需要个性化本地重锚提示，可在 `<dataDir>/reanchor.local.md` 创建常规非符号链接文件（`<= 2048` 字节），守护 Hook 将优先读取该文件并在 `uninstall.mjs --purge-data` 时自动保留。
 
 ---

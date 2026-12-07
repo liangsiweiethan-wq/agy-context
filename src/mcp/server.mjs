@@ -76,7 +76,10 @@ function inspectIndexSchema(dataDir, dbPath, sizeBytes) {
     if (actual !== null && actual !== '1' && actual !== SCHEMA_VERSION) {
       return { ...base, schema_version: actual, schema_ok: false, schema_error: 'UNSUPPORTED_SCHEMA_VERSION' };
     }
-    if (actual === SCHEMA_VERSION && st.schemaComplete) return { ...base, schema_version: actual };
+    if (actual === SCHEMA_VERSION && st.schemaComplete) {
+      const embeddingCount = Number(db.prepare('SELECT COUNT(*) AS cnt FROM step_embeddings').get()?.cnt ?? 0);
+      return { ...base, schema_version: actual, embedding_count: embeddingCount };
+    }
     const schemaError = actual === '1' ? 'LEGACY_SCHEMA_NEEDS_REBUILD' : 'CORRUPT_OR_INCOMPLETE_SCHEMA';
     return { ...base, schema_version: actual, schema_ok: false, schema_needs_rebuild: true, schema_error: schemaError };
   } catch (err) {
@@ -163,14 +166,23 @@ export function runDoctor(opts = {}) {
   const guardDb = dbInfo(resolveGuardDbPath(opts));
   Object.assign(guardDb, inspectGuardDb(dataDir, guardDb.path, guardDb.size_bytes, outsideBrain, brainOverlapErr));
 
-  let semantic = { configured: false, loopback_ok: false, allow_remote: false };
+  let semantic = { configured: false, loopback_ok: false, allow_remote: false, default_mode: 'fts' };
   try {
     const semCfg = resolveSemanticConfig(opts);
     if (semCfg?.enabled || semCfg?.endpoint) {
-      semantic = { configured: true, model: semCfg.model || null, loopback_ok: Boolean(semCfg.is_loopback ?? semCfg.loopback_ok ?? true), allow_remote: Boolean(semCfg.allow_remote) };
+      semantic = {
+        configured: true,
+        model: semCfg.model || null,
+        dimensions: semCfg.dimensions ?? null,
+        query_instruction_set: Boolean(semCfg.query_instruction),
+        min_score: semCfg.min_score ?? 0,
+        default_mode: semCfg.default_search_mode === 'fts' ? 'fts' : 'hybrid',
+        loopback_ok: Boolean(semCfg.is_loopback ?? semCfg.loopback_ok ?? true),
+        allow_remote: Boolean(semCfg.allow_remote),
+      };
     }
   } catch (err) {
-    semantic = { configured: true, loopback_ok: false, allow_remote: false, error: err?.code || String(err?.message || err) };
+    semantic = { configured: true, loopback_ok: false, allow_remote: false, default_mode: 'fts', error: err?.code || String(err?.message || err) };
   }
 
   const localCfg = readLocalConfigFile(opts);

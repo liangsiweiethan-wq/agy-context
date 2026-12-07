@@ -4,6 +4,7 @@ import https from 'node:https';
 import { isIP } from 'node:net';
 import { URL } from 'node:url';
 import { clampEmbeddingTimeoutMs, isPlainObject, makeCodedError, resolveRuntimeConfig } from '../core/config.mjs';
+import { formatQueryForEmbedding, getCachedQueryVector, makeQueryCacheKey } from './query-cache.mjs';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
 const MAX_EMBED_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -111,6 +112,10 @@ function buildRuntimeOpts(envOpts) {
         ...(opts.AGY_CONTEXT_EMBEDDING_API_KEY !== undefined ? { AGY_CONTEXT_EMBEDDING_API_KEY: opts.AGY_CONTEXT_EMBEDDING_API_KEY } : {}),
         ...(opts.AGY_CONTEXT_EMBEDDING_TIMEOUT_MS !== undefined ? { AGY_CONTEXT_EMBEDDING_TIMEOUT_MS: opts.AGY_CONTEXT_EMBEDDING_TIMEOUT_MS } : {}),
         ...(opts.AGY_CONTEXT_ALLOW_REMOTE_EMBEDDING !== undefined ? { AGY_CONTEXT_ALLOW_REMOTE_EMBEDDING: opts.AGY_CONTEXT_ALLOW_REMOTE_EMBEDDING } : {}),
+        ...(opts.AGY_CONTEXT_EMBEDDING_DIMENSIONS !== undefined ? { AGY_CONTEXT_EMBEDDING_DIMENSIONS: opts.AGY_CONTEXT_EMBEDDING_DIMENSIONS } : {}),
+        ...(opts.AGY_CONTEXT_EMBEDDING_QUERY_INSTRUCTION !== undefined ? { AGY_CONTEXT_EMBEDDING_QUERY_INSTRUCTION: opts.AGY_CONTEXT_EMBEDDING_QUERY_INSTRUCTION } : {}),
+        ...(opts.AGY_CONTEXT_EMBEDDING_MIN_SCORE !== undefined ? { AGY_CONTEXT_EMBEDDING_MIN_SCORE: opts.AGY_CONTEXT_EMBEDDING_MIN_SCORE } : {}),
+        ...(opts.AGY_CONTEXT_DEFAULT_SEARCH_MODE !== undefined ? { AGY_CONTEXT_DEFAULT_SEARCH_MODE: opts.AGY_CONTEXT_DEFAULT_SEARCH_MODE } : {}),
       };
   return { ...opts, env: mergedEnv };
 }
@@ -125,13 +130,22 @@ export function resolveSemanticConfig(envOpts = {}) {
   const timeoutMs = cfg.embedding_timeout_ms;
   const model = cfg.embedding_model || 'default';
   const apiKey = cfg.embedding_api_key || null;
+  const baseFields = {
+    model,
+    api_key: apiKey,
+    timeout_ms: timeoutMs,
+    dimensions: cfg.embedding_dimensions ?? null,
+    query_instruction: cfg.embedding_query_instruction || '',
+    min_score: cfg.embedding_min_score ?? 0,
+    default_search_mode: cfg.default_search_mode || 'auto',
+  };
 
   if (!cfg.embedding_endpoint) {
-    return { enabled: false, endpoint: null, hostname: null, is_loopback: false, allow_remote: allowRemote, model, api_key: apiKey, timeout_ms: timeoutMs };
+    return { enabled: false, endpoint: null, hostname: null, is_loopback: false, allow_remote: allowRemote, ...baseFields };
   }
 
   const { url, hostname, isLoopback } = validateEndpointUrl(cfg.embedding_endpoint, allowRemote);
-  return { enabled: true, endpoint: url.toString(), hostname, is_loopback: isLoopback, allow_remote: allowRemote, model, api_key: apiKey, timeout_ms: timeoutMs };
+  return { enabled: true, endpoint: url.toString(), hostname, is_loopback: isLoopback, allow_remote: allowRemote, ...baseFields };
 }
 
 function validateEmbeddingVector(vec) {
@@ -221,7 +235,9 @@ function requestJsonOnce(url, target, headers, bodyBuf, timeoutMs) {
       }
       if (code < 200 || code >= 300) {
         res.resume();
-        fail(makeCodedError(`Embedding endpoint returned HTTP ${code}`, 'EMBEDDING_REQUEST_FAILED'));
+        const err = makeCodedError(`Embedding endpoint returned HTTP ${code}`, 'EMBEDDING_REQUEST_FAILED');
+        err.statusCode = code;
+        fail(err);
         return;
       }
       const chunks = [];
@@ -278,7 +294,11 @@ async function postJson(url, targets, headers, bodyObj, getTimeoutMs, fetchImpl)
     let text;
     try {
       const resp = await fetchImpl(url.toString(), { method: 'POST', headers, body: bodyStr, redirect: 'error', signal });
-      if (!resp.ok) throw makeCodedError(`Embedding endpoint returned HTTP ${resp.status}`, 'EMBEDDING_REQUEST_FAILED');
+      if (!resp.ok) {
+        const err = makeCodedError(`Embedding endpoint returned HTTP ${resp.status}`, 'EMBEDDING_REQUEST_FAILED');
+        err.statusCode = resp.status;
+        throw err;
+      }
       text = await resp.text();
     } catch (err) {
       if (err?.code === 'EMBEDDING_REQUEST_FAILED' || err?.code === 'EMBEDDING_TIMEOUT') throw err;
@@ -342,13 +362,36 @@ export async function embedTexts(texts, config, deadlineAt = Infinity, deps = {}
       throw makeCodedError('Unrecognized Ollama embedding response shape', 'EMBEDDING_REQUEST_FAILED');
     }
   } else {
-    const json = await postJson(url, targets, headers, { model: config.model || 'default', input: cleanTexts }, computeTimeout, fetchImpl);
+    const reqBody = {
+      model: config.model || 'default',
+      input: cleanTexts,
+      ...(Number.isInteger(config.dimensions) ? { dimensions: config.dimensions } : {}),
+    };
+    const json = await postJson(url, targets, headers, reqBody, computeTimeout, fetchImpl);
     embeddings = extractBatchEmbeddings(json, cleanTexts.length);
   }
 
   const dims = embeddings[0].length;
+  if (Number.isInteger(config.dimensions) && dims !== config.dimensions) {
+    throw makeCodedError(`Embedding dimension mismatch: expected ${config.dimensions}, got ${dims}`, 'EMBEDDING_DIMENSION_MISMATCH');
+  }
   for (let i = 1; i < embeddings.length; i += 1) {
-    if (embeddings[i].length !== dims) throw makeCodedError(`Inconsistent embedding dimensions: expected ${dims}, got ${embeddings[i].length}`, 'EMBEDDING_REQUEST_FAILED');
+    if (embeddings[i].length !== dims) {
+      const code = Number.isInteger(config.dimensions) ? 'EMBEDDING_DIMENSION_MISMATCH' : 'EMBEDDING_REQUEST_FAILED';
+      throw makeCodedError(`Inconsistent embedding dimensions: expected ${dims}, got ${embeddings[i].length}`, code);
+    }
   }
   return embeddings;
+}
+
+/** Embed a single search query, applying optional asymmetric instruction prefix and reading LRU cache. */
+export async function embedQueryText(queryText, config, deadlineAt = Infinity, deps = {}) {
+  const useCache = deps?.bypassCache !== true && typeof deps?.fetchImpl !== 'function';
+  if (useCache) {
+    const cached = getCachedQueryVector(makeQueryCacheKey(config, queryText));
+    if (cached) return { vec: cached, fromCache: true };
+  }
+  const formatted = formatQueryForEmbedding(queryText, config?.query_instruction);
+  const [vec] = await embedTexts([formatted], config, deadlineAt, deps);
+  return { vec: new Float32Array(vec), fromCache: false };
 }

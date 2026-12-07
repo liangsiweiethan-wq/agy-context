@@ -23,7 +23,7 @@ const REQUIRED_SRC_MODULES = [
   'core/config.mjs', 'core/paths.mjs', 'core/clean.mjs', 'core/workspace.mjs', 'core/jsonl.mjs', 'core/probe.mjs', 'core/budget.mjs', 'core/sqlite.mjs',
   'index/db.mjs', 'index/catalog.mjs', 'index/sync.mjs',
   'search/synonyms.mjs', 'search/tokenizer.mjs', 'search/regex-guard.mjs', 'search/regex-worker.mjs', 'search/rank.mjs', 'search/fts.mjs', 'search/read.mjs',
-  'semantic/provider.mjs', 'semantic/vector.mjs',
+  'semantic/provider.mjs', 'semantic/query-cache.mjs', 'semantic/vector.mjs', 'semantic/hybrid.mjs', 'semantic/warmup.mjs',
   'guard/state.mjs', 'guard/notify.mjs', 'guard/rehydrate.mjs', 'guard/cli.mjs',
   'mcp/tools.mjs', 'mcp/server.mjs',
 ];

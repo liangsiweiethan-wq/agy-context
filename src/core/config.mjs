@@ -18,10 +18,13 @@ export const VALID_ROLES = new Set(['all', 'user', 'assistant', 'tool', 'error',
 export const VALID_SORTS = new Set(['hybrid', 'recent', 'relevance']);
 export const VALID_MODES = new Set(['fts', 'regex', 'semantic', 'hybrid']);
 export const VALID_TIMELINE_KINDS = new Set(['all', 'user', 'files', 'checkpoints']);
+export const VALID_DEFAULT_SEARCH_MODES = new Set(['auto', 'fts', 'hybrid']);
 
 export const DEFAULT_EMBEDDING_TIMEOUT_MS = 4000;
 export const MIN_EMBEDDING_TIMEOUT_MS = 100;
 export const MAX_EMBEDDING_TIMEOUT_MS = 60000;
+export const DEFAULT_EMBEDDING_DIMENSIONS_MIN = 32;
+export const DEFAULT_EMBEDDING_DIMENSIONS_MAX = 4096;
 
 const UNEXPANDED_VAR_RE = /\$\{[^}]*\}/;
 
@@ -186,6 +189,31 @@ export function readLocalConfigFile(opts = {}) {
   }
 }
 
+function parseOptionalDimensions(raw) {
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string' && !raw.trim()) return null;
+  return clampInt(raw, DEFAULT_EMBEDDING_DIMENSIONS_MIN, DEFAULT_EMBEDDING_DIMENSIONS_MAX, null);
+}
+
+function parseMinScore(raw) {
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return 0;
+  const num = typeof raw === 'number' ? raw : (typeof raw === 'string' && raw.trim() ? Number(raw.trim()) : NaN);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.min(0.99, Number(num.toFixed(4)));
+}
+
+function parseQueryInstruction(raw) {
+  if (typeof raw !== 'string') return '';
+  const clean = raw.replace(/\0/g, '').trim();
+  return clean.length > 512 ? clean.slice(0, 512).trim() : clean;
+}
+
+function parseDefaultSearchMode(raw) {
+  if (typeof raw !== 'string') return 'auto';
+  const norm = raw.trim().toLowerCase();
+  return VALID_DEFAULT_SEARCH_MODES.has(norm) ? norm : 'auto';
+}
+
 /** Resolve runtime configuration from explicit options, AGY_CONTEXT_* env vars, and optional config.local.json. */
 export function resolveRuntimeConfig(opts = {}) {
   const options = isPlainObject(opts) ? opts : {};
@@ -199,7 +227,7 @@ export function resolveRuntimeConfig(opts = {}) {
   const localCfg = readLocalConfigFile(options);
   const localData = localCfg.ok ? localCfg.data : {};
 
-  const rawMaxMb = options.cacheMaxMb ?? options.cache_max_mb ?? env.AGY_CONTEXT_CACHE_MAX_MB;
+  const rawMaxMb = options.cacheMaxMb ?? options.cache_max_mb ?? env.AGY_CONTEXT_CACHE_MAX_MB ?? localData.cacheMaxMb ?? localData.cache_max_mb;
   const cacheMaxMb = clampInt(rawMaxMb, 0, 1024 * 1024, DEFAULT_MAX_CACHE_MB);
   let maxCacheBytes = cacheMaxMb * 1024 * 1024;
   const explicitBytes = options.maxCacheBytes ?? options.max_cache_bytes;
@@ -222,6 +250,22 @@ export function resolveRuntimeConfig(opts = {}) {
     env.AGY_CONTEXT_ALLOW_REMOTE_EMBEDDING,
     localData.allowRemoteEmbedding === true || localData.allow_remote_embedding === true,
   );
+  const embeddingDimensions = parseOptionalDimensions(
+    options.embeddingDimensions ?? options.embedding_dimensions
+      ?? env.AGY_CONTEXT_EMBEDDING_DIMENSIONS ?? localData.embeddingDimensions ?? localData.embedding_dimensions,
+  );
+  const embeddingQueryInstruction = parseQueryInstruction(
+    options.embeddingQueryInstruction ?? options.embedding_query_instruction
+      ?? env.AGY_CONTEXT_EMBEDDING_QUERY_INSTRUCTION ?? localData.embeddingQueryInstruction ?? localData.embedding_query_instruction,
+  );
+  const embeddingMinScore = parseMinScore(
+    options.embeddingMinScore ?? options.embedding_min_score
+      ?? env.AGY_CONTEXT_EMBEDDING_MIN_SCORE ?? localData.embeddingMinScore ?? localData.embedding_min_score,
+  );
+  const defaultSearchMode = parseDefaultSearchMode(
+    options.defaultSearchMode ?? options.default_search_mode
+      ?? env.AGY_CONTEXT_DEFAULT_SEARCH_MODE ?? localData.defaultSearchMode ?? localData.default_search_mode,
+  );
 
   return {
     plugin_id: PLUGIN_ID,
@@ -241,5 +285,9 @@ export function resolveRuntimeConfig(opts = {}) {
     embedding_api_key: embeddingApiKey,
     embedding_timeout_ms: embeddingTimeoutMs,
     allow_remote_embedding: allowRemoteEmbedding,
+    embedding_dimensions: embeddingDimensions,
+    embedding_query_instruction: embeddingQueryInstruction,
+    embedding_min_score: embeddingMinScore,
+    default_search_mode: defaultSearchMode,
   };
 }

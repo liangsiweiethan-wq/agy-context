@@ -4,9 +4,9 @@ import { refreshSessionCatalog } from '../index/catalog.mjs';
 import { closeDbQuietly, openIndexDb, pruneIndexedStepsIfNeeded, touchSessionAccess } from '../index/db.mjs';
 import { syncConversationSteps } from '../index/sync.mjs';
 import { decodeSqlText, sqlNulSafeText } from '../core/sqlite.mjs';
-import { resolveSemanticConfig } from '../semantic/provider.mjs';
+import { resolveEffectiveSearchMode, runHybridSemanticPhase } from '../semantic/hybrid.mjs';
 import { searchSemanticCandidates } from '../semantic/vector.mjs';
-import { appendCommonSqlFilters, buildSearchCandidate, fuseWithRrf, makeRegexSnippet, makeSnippet, rankCandidates } from './rank.mjs';
+import { appendCommonSqlFilters, buildSearchCandidate, makeRegexSnippet, makeSnippet, rankCandidates } from './rank.mjs';
 import { compileSafeRegex, runRegexScanOffThread, startRegexWorkerEarly } from './regex-guard.mjs';
 import { buildExpandedQueryPlan, buildRelaxedQueryPlan, extractHighlightTerms, parseSearchQueryPlan, segmentCjkForFts } from './tokenizer.mjs';
 
@@ -64,7 +64,9 @@ function parseSearchParams(params, envOpts = {}) {
   const hasSingle = params.conversation_id !== undefined, hasArray = params.conversation_ids !== undefined;
   assertArg(hasSingle !== hasArray, 'Provide either conversation_id or conversation_ids');
 
-  const mode = assertEnum(params.mode ?? 'fts', VALID_MODES, 'mode');
+  const requestedMode = params.mode !== undefined ? assertEnum(params.mode, VALID_MODES, 'mode') : undefined;
+  const resolved = resolveEffectiveSearchMode(requestedMode, envOpts);
+  const mode = resolved.mode;
   const role = assertEnum(params.role ?? 'all', VALID_ROLES, 'role');
   const sort = assertEnum(params.sort ?? 'hybrid', VALID_SORTS, 'sort');
   const source = assertEnum(params.source ?? envOpts?.source ?? 'all', VALID_SOURCES, 'source');
@@ -104,7 +106,7 @@ function parseSearchParams(params, envOpts = {}) {
   const rawDeadline = params.deadline_ms ?? params.deadlineMs ?? envOpts?.deadline_ms ?? envOpts?.deadlineMs;
   if (rawDeadline !== undefined) assertArg(typeof rawDeadline === 'number' && Number.isFinite(rawDeadline) && rawDeadline > 0, 'deadline_ms must be > 0');
   return {
-    query, mode, role, sort, expand, includeSystem, limit, targetKind, targetIds, excludeId, source, workspace, maxSessions,
+    query, mode, semCfg: resolved.semCfg, configError: resolved.configError, role, sort, expand, includeSystem, limit, targetKind, targetIds, excludeId, source, workspace, maxSessions,
     afterStep, beforeStep, deadlineAt: Number.isFinite(envOpts?.deadlineAt) ? envOpts.deadlineAt : (Date.now() + (rawDeadline ?? defaultMs)), crossSession: targetKind !== 'single',
   };
 }
@@ -333,8 +335,8 @@ function syncTargetSessions(db, candidateIds, cfg, envOpts, sessionMetaById) {
 /** Search single, explicit array, or wildcard "*" conversations across FTS5, regex, semantic, or hybrid modes. */
 export async function searchTranscripts(params, envOpts = {}) {
   const cfg = parseSearchParams(params, envOpts);
-  const semCfg = (cfg.mode === 'semantic' || cfg.mode === 'hybrid') ? resolveSemanticConfig(envOpts) : null;
-  if (cfg.mode === 'semantic' && !semCfg.enabled) throw makeCodedError('Semantic search is not configured (set AGY_CONTEXT_EMBEDDING_ENDPOINT)', 'SEMANTIC_NOT_CONFIGURED');
+  const semCfg = cfg.semCfg;
+  if (cfg.mode === 'semantic' && !semCfg?.enabled) throw makeCodedError('Semantic search is not configured (set AGY_CONTEXT_EMBEDDING_ENDPOINT)', 'SEMANTIC_NOT_CONFIGURED');
   if (cfg.mode === 'regex') startRegexWorkerEarly();
 
   const { db, db_path } = openIndexDb({ ...envOpts, deadlineAt: cfg.deadlineAt });
@@ -347,6 +349,7 @@ export async function searchTranscripts(params, envOpts = {}) {
       return { ok: false, found: false, reason: synced.lastReason, ...(cfg.targetKind === 'single' ? { conversation_id: cfg.targetIds[0] } : {}), mode: cfg.mode, match_mode: cfg.mode, cross_session: cfg.crossSession, sessions_searched: 0, skipped_large: synced.skippedLarge, partial, total_matches: 0, hits: [] };
     }
     let executedIds = [], matchMode = cfg.mode, expandedTerms = [], branchesTruncated = false, totalMatches = 0, candidates = [];
+    let semanticDegraded = Boolean(cfg.configError), semanticError = cfg.configError;
     const semOpts = { role: cfg.role, source: cfg.source, includeSystem: cfg.includeSystem, afterStep: cfg.afterStep, beforeStep: cfg.beforeStep, sessionMetaById, deadlineAt: cfg.deadlineAt };
     if (synced.syncedIds.length > 0 && Date.now() < cfg.deadlineAt) {
       if (cfg.mode === 'regex') {
@@ -368,11 +371,13 @@ export async function searchTranscripts(params, envOpts = {}) {
           totalMatches = ftsSnap.fts.totalMatches; candidates = ftsSnap.fts.candidates; partial = partial || ftsSnap.fts.partial;
           if (ftsSnap.fts.ranAny) executedIds = ftsSnap.snap.activeIds;
         } else { executedIds = ftsSnap.snap.activeIds; }
-        if (cfg.mode === 'hybrid' && semCfg?.enabled && executedIds.length > 0 && Date.now() < cfg.deadlineAt) {
-          const sem = await searchSemanticCandidates(db, executedIds, cfg.query, semOpts, envOpts); partial = partial || sem.partial;
-          candidates = fuseWithRrf([...candidates].sort((a, b) => (b.relNorm !== a.relNorm ? b.relNorm - a.relNorm : b.step_index - a.step_index)), sem.candidates, 60);
-          totalMatches = Math.max(totalMatches, candidates.length);
-          if (sem.candidates.length > 0) matchMode = 'hybrid';
+        if (cfg.mode === 'hybrid') {
+          const hy = await runHybridSemanticPhase(db, executedIds, cfg, candidates, totalMatches, semCfg, semOpts, envOpts);
+          partial = partial || hy.partial;
+          candidates = hy.candidates;
+          totalMatches = hy.totalMatches;
+          if (hy.matchMode) matchMode = hy.matchMode;
+          if (hy.semanticDegraded) { semanticDegraded = true; semanticError = hy.semanticError; }
         }
       }
     } else if (synced.syncedIds.length > 0) partial = true;
@@ -384,7 +389,7 @@ export async function searchTranscripts(params, envOpts = {}) {
     return {
       ok: !targetWithheld, found: true, ...(targetWithheld ? { reason: synced.skippedLarge > 0 ? 'TRANSCRIPT_TOO_LARGE' : 'TIMED_OUT' } : {}),
       ...(single ? { conversation_id: executedIds[0], total_steps: single.totalSteps, max_step_index: single.maxStepIndex } : (!cfg.crossSession ? { conversation_id: cfg.targetIds[0], total_steps: 0, max_step_index: -1 } : {})),
-      mode: cfg.mode, match_mode: matchMode, ...(expandedTerms.length > 0 ? { expanded_terms: expandedTerms } : {}), ...(branchesTruncated ? { branches_truncated: true } : {}),
+      mode: cfg.mode, match_mode: matchMode, ...(semanticDegraded ? { semantic_degraded: true, semantic_error: semanticError } : {}), ...(expandedTerms.length > 0 ? { expanded_terms: expandedTerms } : {}), ...(branchesTruncated ? { branches_truncated: true } : {}),
       cross_session: cfg.crossSession, sessions_searched: executedIds.length, skipped_large: synced.skippedLarge, partial, total_matches: totalMatches, hits,
     };
   } finally { closeDbQuietly(db); }

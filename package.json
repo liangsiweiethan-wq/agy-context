@@ -11,7 +11,8 @@
     "test": "node --test --test-concurrency=1 test/*.test.mjs",
     "privacy-check": "node scripts/privacy-scan.mjs",
     "install-plugin": "node scripts/install.mjs",
-    "uninstall-plugin": "node scripts/uninstall.mjs"
+    "uninstall-plugin": "node scripts/uninstall.mjs",
+    "warmup-embeddings": "node scripts/warmup-embeddings.mjs"
   },
   "author": "liangsiweiethan-wq",
   "license": "MIT"
