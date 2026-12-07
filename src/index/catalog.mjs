@@ -6,6 +6,7 @@ import { deprioritizeBareHome, isBareHomeDir, normalizeWorkspaceCandidate } from
 import { VALID_SOURCES, isPlainObject, makeCodedError } from '../core/config.mjs';
 import { readHeadAndTailMeta } from '../core/jsonl.mjs';
 import { openTranscriptReadOnly, resolveBrainRoots, resolveTranscriptInRoot, validateConversationId } from '../core/paths.mjs';
+import { prepareWrite } from '../core/sqlite.mjs';
 import { closeDbQuietly, openIndexDb } from './db.mjs';
 
 const ROOT_ORDER = { custom: 0, desktop: 1, cli: 2 };
@@ -198,12 +199,12 @@ export function refreshSessionCatalog(db, opts = {}) {
       partial = true;
     } else {
       const selectLive = db.prepare('SELECT source_root, source_file, source_dev, source_ino, mtime_ns, size_bytes, indexed_offset, prefix_sha256, updated_at, approx_steps, first_prompt, workspaces_json, is_subagent FROM sessions WHERE conversation_id = ?');
-      const insertStmt = db.prepare(`INSERT INTO sessions (conversation_id, source_root, source_file, source_dev, source_ino, mtime_ns, size_bytes, started_at, updated_at, first_step, first_epoch_ms, approx_steps, first_prompt, workspaces_json, is_subagent, prefix_sha256, last_accessed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-      const updateStmt = db.prepare(`UPDATE sessions SET source_root = ?, source_file = ?, source_dev = ?, source_ino = ?, mtime_ns = ?, size_bytes = ?, started_at = ?, updated_at = ?, first_step = ?, first_epoch_ms = ?, approx_steps = ?, first_prompt = ?, workspaces_json = ?, is_subagent = ?, prefix_sha256 = ? WHERE conversation_id = ?`);
-      const delFts = db.prepare('DELETE FROM steps_fts WHERE rowid IN (SELECT id FROM steps WHERE conversation_id = ?)');
-      const delSteps = db.prepare('DELETE FROM steps WHERE conversation_id = ?');
-      const resetSess = db.prepare('UPDATE sessions SET indexed_steps = 0, max_step = -1, indexed_offset = 0, prefix_sha256 = ? WHERE conversation_id = ?');
-      const delSess = db.prepare('DELETE FROM sessions WHERE conversation_id = ?');
+      const insertStmt = prepareWrite(db, `INSERT INTO sessions (conversation_id, source_root, source_file, source_dev, source_ino, mtime_ns, size_bytes, started_at, updated_at, first_step, first_epoch_ms, approx_steps, first_prompt, workspaces_json, is_subagent, prefix_sha256, last_accessed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      const updateStmt = prepareWrite(db, `UPDATE sessions SET source_root = ?, source_file = ?, source_dev = ?, source_ino = ?, mtime_ns = ?, size_bytes = ?, started_at = ?, updated_at = ?, first_step = ?, first_epoch_ms = ?, approx_steps = ?, first_prompt = ?, workspaces_json = ?, is_subagent = ?, prefix_sha256 = ? WHERE conversation_id = ?`);
+      const delFts = prepareWrite(db, 'DELETE FROM steps_fts WHERE rowid IN (SELECT id FROM steps WHERE conversation_id = ?)');
+      const delSteps = prepareWrite(db, 'DELETE FROM steps WHERE conversation_id = ?');
+      const resetSess = prepareWrite(db, 'UPDATE sessions SET indexed_steps = 0, max_step = -1, indexed_offset = 0, prefix_sha256 = ? WHERE conversation_id = ?');
+      const delSess = prepareWrite(db, 'DELETE FROM sessions WHERE conversation_id = ?');
       const nowMs = Date.now();
 
       db.exec('BEGIN IMMEDIATE');

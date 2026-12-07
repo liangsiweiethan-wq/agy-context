@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { VALID_SOURCES, makeCodedError } from '../core/config.mjs';
+import { prepareWrite } from '../core/sqlite.mjs';
 import { appendCommonSqlFilters, makeSnippet, safeParseFilesJson, safeSlice } from '../search/rank.mjs';
 import { extractHighlightTerms } from '../search/tokenizer.mjs';
 import { embedTexts, resolveSemanticConfig } from './provider.mjs';
@@ -91,7 +92,7 @@ function upsertStepEmbeddings(db, items, vectors, model, dims, source = 'all', e
     const checkConds = ['s.id = ?', 's.conversation_id = ?', 's.step_index = ?'], checkTail = [];
     appendSourceCond(checkConds, checkTail, source, 's');
     const checkStepStmt = db.prepare(`SELECT s.raw_text FROM steps s WHERE ${checkConds.join(' AND ')}`);
-    const upsertStmt = db.prepare('INSERT INTO step_embeddings (step_id, model, dims, vec) VALUES (?, ?, ?, ?) ON CONFLICT(step_id) DO UPDATE SET model = excluded.model, dims = excluded.dims, vec = excluded.vec');
+    const upsertStmt = prepareWrite(db, 'INSERT INTO step_embeddings (step_id, model, dims, vec) VALUES (?, ?, ?, ?) ON CONFLICT(step_id) DO UPDATE SET model = excluded.model, dims = excluded.dims, vec = excluded.vec');
     for (let i = 0; i < items.length; i += 1) {
       const { row, text_sha256 } = items[i];
       if (!validCids.has(row.conversation_id)) continue;
@@ -117,8 +118,8 @@ function ensureEndpointCacheScope(db, model, endpoint) {
   db.exec('BEGIN IMMEDIATE;');
   try {
     const live = db.prepare('SELECT value FROM meta WHERE key = ?').get(key)?.value ?? null;
-    if (live && live !== scopeVal) db.prepare('DELETE FROM step_embeddings WHERE model = ?').run(model);
-    if (live !== scopeVal) db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)').run(key, scopeVal);
+    if (live && live !== scopeVal) prepareWrite(db, 'DELETE FROM step_embeddings WHERE model = ?').run(model);
+    if (live !== scopeVal) prepareWrite(db, 'INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)').run(key, scopeVal);
     db.exec('COMMIT;');
     return scopeVal;
   } catch (err) {

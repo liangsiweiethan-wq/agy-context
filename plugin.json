@@ -1,7 +1,7 @@
 {
   "name": "agy-context",
   "displayName": "AGY Context",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Zero-dependency local Antigravity plugin unifying panic-free PreInvocation context guard rehydration, watermark alerts, and incremental SQLite FTS5, regex, and optional local semantic search across Desktop and CLI transcripts.",
   "logo": "assets/logo.svg",
   "author": "liangsiweiethan-wq",

@@ -1,6 +1,6 @@
 {
   "name": "agy-context",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Zero-dependency local Antigravity plugin unifying panic-free PreInvocation context guard rehydration with incremental SQLite FTS5, regex, and optional local semantic transcript search.",
   "type": "module",
   "engines": {

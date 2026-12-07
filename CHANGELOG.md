@@ -4,6 +4,16 @@ All notable changes to `agy-context` (and its predecessors `agy-transcript-searc
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-07
+
+### Fixed
+
+- Fixed `RangeError [ERR_OUT_OF_RANGE]` on `node:sqlite` `.run()` when FTS5 `contentless_delete=1` internal shadow rows (`steps_fts_data`) leave SQLite connection-level `sqlite3_last_insert_rowid() > Number.MAX_SAFE_INTEGER` (`2^53 - 1`), by routing `index.sqlite` write statements through `prepareWrite` (`stmt.setReadBigInts(true)`).
+
+### Changed
+
+- Optimized `syncConversationSteps` (`src/index/sync.mjs`) to only run `DELETE FROM step_embeddings` and `DELETE FROM steps_fts` when updating an existing `(conversation_id, step_index)`, avoiding unnecessary delete tombstones and extra FTS5 write I/O on brand-new step inserts.
+
 ## [2.0.0] - 2026-12-07
 
 ### Added

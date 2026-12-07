@@ -1546,4 +1546,47 @@ describe('catalog & incremental sync contracts', () => {
       closeDbQuietly(db);
     }
   });
+
+  it('survives >MAX_SAFE_INTEGER last_insert_rowid and skips tombstones on brand-new step inserts', (t) => {
+    const { desktopRoot, dataDir, envOpts } = makeDualSandbox(t, 'agy-ctx-bigint-fts-');
+    const cidA = 'bigint-fts-alpha';
+    const cidB = 'bigint-fts-beta';
+    writeTranscript(desktopRoot, cidA, 'transcript_full.jsonl', [
+      { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:00:00Z', content: 'OldAlphaToken before overwrite' },
+      { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:01:00Z', content: 'FreshAlphaToken after overwrite' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:02:00Z', content: 'SecondBrandNewStep content' },
+    ]);
+
+    const { db, db_path } = openIndexDb(envOpts);
+    try {
+      db.exec('CREATE TEMP TABLE _high_rowid_probe (id INTEGER PRIMARY KEY)');
+      const bump = db.prepare('INSERT INTO _high_rowid_probe(id) VALUES (?)');
+      bump.setReadBigInts(true);
+      bump.run(9_011_047_545_438_208n);
+
+      const syncRes = syncConversationSteps(db, cidA, envOpts);
+      assert.equal(syncRes.ok, true);
+      assert.equal(syncRes.total_steps, 2);
+
+      const oldHits = db.prepare("SELECT rowid FROM steps_fts WHERE steps_fts MATCH 'OldAlphaToken'").all();
+      const newHits = db.prepare("SELECT rowid FROM steps_fts WHERE steps_fts MATCH 'FreshAlphaToken'").all();
+      assert.equal(oldHits.length, 0);
+      assert.equal(newHits.length, 1);
+
+      bump.run(9_011_047_545_438_209n);
+      writeTranscript(desktopRoot, cidB, 'transcript_full.jsonl', [
+        { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T11:00:00Z', content: 'BetaCatalogEntry content' },
+      ]);
+      const cat = refreshSessionCatalog(db, envOpts);
+      assert.equal(cat.added >= 1, true);
+      touchSessionAccess(db, [cidA, cidB]);
+      bump.run(9_011_047_545_438_210n);
+      syncConversationSteps(db, cidB, envOpts);
+      bump.run(9_011_047_545_438_211n);
+      const pruned = pruneIndexedStepsIfNeeded(db, db_path, { ...envOpts, maxCacheBytes: 1, targetBytes: 1, protectedIds: [cidB] });
+      assert.equal(pruned.pruned_sessions, 1);
+    } finally {
+      closeDbQuietly(db);
+    }
+  });
 });

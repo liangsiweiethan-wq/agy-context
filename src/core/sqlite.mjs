@@ -356,3 +356,10 @@ export function applyBasePragmas(db, busyTimeoutMs = 3000, opts = {}) {
     }
   }
 }
+
+/** Prepare a write statement with BigInt rowid readback so >2^53 FTS5 shadow rowids never throw ERR_OUT_OF_RANGE. */
+export function prepareWrite(db, sql) {
+  const stmt = db.prepare(sql);
+  stmt.setReadBigInts(true);
+  return stmt;
+}

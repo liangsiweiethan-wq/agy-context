@@ -4,6 +4,7 @@ import { WARM_LARGE_DELTA_BYTES, clampInt, isPlainObject, makeCodedError } from 
 import { cleanUserPromptText, clipSingleLine, deprioritizeBareHome, extractWorkspacesFromRecords } from '../core/clean.mjs';
 import { normalizeStepRecord, readHeadAndTailMeta } from '../core/jsonl.mjs';
 import { openTranscriptReadOnly, validateConversationId } from '../core/paths.mjs';
+import { prepareWrite } from '../core/sqlite.mjs';
 import { segmentCjkForFts } from '../search/tokenizer.mjs';
 import { EMPTY_SHA256 } from './db.mjs';
 
@@ -131,7 +132,7 @@ function ensureSessionRow(db, fd, fileSize, sourceInfo, deadlineAt, preloadedMet
   const meta = preloadedMeta ?? readHeadAndTailMeta(fd, fileSize, sourceInfo.mtime_ns, deadlineAt);
   if (meta.short_read) throw makeCodedError('Short read while reading transcript metadata', 'TRANSCRIPT_SHORT_READ');
   if (meta.partial) throw makeCodedError('Timed out extracting complete session metadata', 'SYNC_META_PARTIAL');
-  db.prepare(`
+  prepareWrite(db, `
     INSERT OR IGNORE INTO sessions (
       conversation_id, source_root, source_file, source_dev, source_ino, mtime_ns, size_bytes,
       started_at, updated_at, first_step, first_epoch_ms, approx_steps,
@@ -197,7 +198,7 @@ function runSyncAttempt(db, validId, options, deadlineAt, nowFn = Date.now) {
     );
 
     if (isZeroUpToDate) {
-      if (!options.skipTouchLru) db.prepare('UPDATE sessions SET last_accessed_ms = ? WHERE conversation_id = ?').run(Date.now(), validId);
+      if (!options.skipTouchLru) prepareWrite(db, 'UPDATE sessions SET last_accessed_ms = ? WHERE conversation_id = ?').run(Date.now(), validId);
       return buildUpToDateResult(validId, sourceRoot, sourceFile, sourcePath, sourceDev, sourceIno, 0, mtimeMs, EMPTY_SHA256, getSessionStats(db, validId));
     }
 
@@ -224,7 +225,7 @@ function runSyncAttempt(db, validId, options, deadlineAt, nowFn = Date.now) {
     }
 
     if (sameSizeVerified) {
-      if (!options.skipTouchLru) db.prepare('UPDATE sessions SET last_accessed_ms = ? WHERE conversation_id = ?').run(Date.now(), validId);
+      if (!options.skipTouchLru) prepareWrite(db, 'UPDATE sessions SET last_accessed_ms = ? WHERE conversation_id = ?').run(Date.now(), validId);
       return buildUpToDateResult(validId, sourceRoot, sourceFile, sourcePath, sourceDev, sourceIno, fileSize, mtimeMs, existing.prefix_sha256, getSessionStats(db, validId));
     }
 
@@ -251,11 +252,12 @@ function runSyncAttempt(db, validId, options, deadlineAt, nowFn = Date.now) {
     }
 
     const readFromOffset = needsRebuild ? 0 : savedOffset;
-    const delFtsAll = db.prepare('DELETE FROM steps_fts WHERE rowid IN (SELECT id FROM steps WHERE conversation_id = ?)');
-    const delStepsAll = db.prepare('DELETE FROM steps WHERE conversation_id = ?');
-    const delOneEmbed = db.prepare('DELETE FROM step_embeddings WHERE step_id = ?');
-    const delOneFts = db.prepare('DELETE FROM steps_fts WHERE rowid = ?');
-    const insFts = db.prepare('INSERT INTO steps_fts(rowid, raw_text, cjk_bigrams) VALUES (?, ?, ?)');
+    const selStepId = db.prepare('SELECT id FROM steps WHERE conversation_id = ? AND step_index = ?');
+    const delFtsAll = prepareWrite(db, 'DELETE FROM steps_fts WHERE rowid IN (SELECT id FROM steps WHERE conversation_id = ?)');
+    const delStepsAll = prepareWrite(db, 'DELETE FROM steps WHERE conversation_id = ?');
+    const delOneEmbed = prepareWrite(db, 'DELETE FROM step_embeddings WHERE step_id = ?');
+    const delOneFts = prepareWrite(db, 'DELETE FROM steps_fts WHERE rowid = ?');
+    const insFts = prepareWrite(db, 'INSERT INTO steps_fts(rowid, raw_text, cjk_bigrams) VALUES (?, ?, ?)');
     const upsertStep = db.prepare(`
       INSERT INTO steps (
         conversation_id, step_index, source, type, created_at, raw_text, fts_text, preview_text, files_json, is_noise
@@ -266,12 +268,12 @@ function runSyncAttempt(db, validId, options, deadlineAt, nowFn = Date.now) {
         files_json = excluded.files_json, is_noise = excluded.is_noise
       RETURNING id
     `);
-    const updateSessMeta = db.prepare(`
+    const updateSessMeta = prepareWrite(db, `
       UPDATE sessions SET started_at = ?, updated_at = ?, first_step = ?, first_epoch_ms = ?,
         approx_steps = ?, first_prompt = ?, workspaces_json = ?, is_subagent = ? WHERE conversation_id = ?
     `);
     const safeParseWs = (v) => { try { const a = JSON.parse(v || '[]'); return Array.isArray(a) ? a : []; } catch { return []; } };
-    const updateSess = db.prepare(`
+    const updateSess = prepareWrite(db, `
       UPDATE sessions SET
         source_root = ?, source_file = ?, source_dev = ?, source_ino = ?, mtime_ns = ?, size_bytes = ?,
         updated_at = ?, indexed_steps = ?, max_step = ?, indexed_offset = ?, prefix_sha256 = ?,
@@ -310,8 +312,9 @@ function runSyncAttempt(db, validId, options, deadlineAt, nowFn = Date.now) {
         }
         for (const rec of pendingBatch) {
           const ftsText = rec.fts_text ?? rec.raw_text, storedFts = ftsText === rec.raw_text ? null : ftsText;
+          const hadPrev = Boolean(selStepId.get(validId, rec.step_index));
           const row = upsertStep.get(validId, rec.step_index, rec.source, rec.type, rec.created_at, rec.raw_text, storedFts, rec.preview_text, JSON.stringify(rec.files ?? []), rec.is_noise ? 1 : 0);
-          delOneEmbed.run(row.id); delOneFts.run(row.id);
+          if (hadPrev) { delOneEmbed.run(row.id); delOneFts.run(row.id); }
           insFts.run(row.id, segmentCjkForFts(ftsText), rec.cjk_bigrams ?? '');
           addedSteps += 1;
         }

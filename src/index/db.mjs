@@ -2,7 +2,7 @@ import { chmodSync, lstatSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { PLUGIN_ID, SCHEMA_VERSION, isPlainObject, makeCodedError, resolveRuntimeConfig } from '../core/config.mjs';
 import { assertDataOutsideBrainDirs, collectCandidateBrainRoots, enforcePrivateDbModes, ensurePrivateDataDir, resolveDataDir, resolveIndexDbPath } from '../core/paths.mjs';
-import { applyBasePragmas, assertDbFilesSafe, findNonDirAncestor, isGenuineCorruptionError, isSqliteBusyOrLocked, recoverCorruptDbSafely, stripSqlComments } from '../core/sqlite.mjs';
+import { applyBasePragmas, assertDbFilesSafe, findNonDirAncestor, isGenuineCorruptionError, isSqliteBusyOrLocked, prepareWrite, recoverCorruptDbSafely, stripSqlComments } from '../core/sqlite.mjs';
 
 export { SCHEMA_VERSION };
 export const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -216,7 +216,7 @@ function validateAndInitSchema(db) {
       `);
       db.exec(SCHEMA_SQL);
     }
-    const ins = db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)');
+    const ins = prepareWrite(db, 'INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)');
     ins.run('plugin_id', PLUGIN_ID);
     ins.run('schema_version', SCHEMA_VERSION);
     db.exec('COMMIT');
@@ -298,7 +298,7 @@ export function touchSessionAccess(db, conversationIds) {
   if (unique.length === 0) return;
   const nowMs = Date.now();
   try {
-    const stmt = db.prepare('UPDATE sessions SET last_accessed_ms = ? WHERE conversation_id = ?');
+    const stmt = prepareWrite(db, 'UPDATE sessions SET last_accessed_ms = ? WHERE conversation_id = ?');
     for (const cid of unique) stmt.run(nowMs, cid);
   } catch { /* non-fatal on read-only or transient busy */ }
 }
@@ -344,9 +344,9 @@ export function pruneIndexedStepsIfNeeded(db, dbPathOrOpts, maybeOpts = {}) {
     ORDER BY last_accessed_ms ASC, CAST(mtime_ns AS INTEGER) ASC, conversation_id ASC
   `).all();
 
-  const delFts = db.prepare('DELETE FROM steps_fts WHERE rowid IN (SELECT id FROM steps WHERE conversation_id = ?)');
-  const delSteps = db.prepare('DELETE FROM steps WHERE conversation_id = ?');
-  const resetSess = db.prepare("UPDATE sessions SET indexed_steps = 0, max_step = -1, indexed_offset = 0, prefix_sha256 = '' WHERE conversation_id = ?");
+  const delFts = prepareWrite(db, 'DELETE FROM steps_fts WHERE rowid IN (SELECT id FROM steps WHERE conversation_id = ?)');
+  const delSteps = prepareWrite(db, 'DELETE FROM steps WHERE conversation_id = ?');
+  const resetSess = prepareWrite(db, "UPDATE sessions SET indexed_steps = 0, max_step = -1, indexed_offset = 0, prefix_sha256 = '' WHERE conversation_id = ?");
 
   let currentBytes = initialBytes, prunedSessions = 0;
   for (const row of candidates) {
