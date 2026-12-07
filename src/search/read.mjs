@@ -1,5 +1,6 @@
 import { VALID_ROLES, VALID_SOURCES, VALID_TIMELINE_KINDS, isPlainObject, makeCodedError } from '../core/config.mjs';
 import { validateConversationId } from '../core/paths.mjs';
+import { decodeSqlText, sqlNulSafeText } from '../core/sqlite.mjs';
 import { closeDbQuietly, openIndexDb, pruneIndexedStepsIfNeeded, touchSessionAccess } from '../index/db.mjs';
 import { syncConversationSteps } from '../index/sync.mjs';
 import {
@@ -214,7 +215,7 @@ export function readTranscriptSteps(params, envOpts = {}) {
 
     const { sync, rows, stats } = readConsistentSession(db, conversationId, envOpts, source, deadlineAt, () => db.prepare(
       `SELECT step_index, source, type, created_at, files_json,
-              CASE WHEN ? = 1 AND UPPER(type) = 'USER_INPUT' THEN COALESCE(fts_text, raw_text) ELSE raw_text END AS selected_text
+              CASE WHEN ? = 1 AND UPPER(type) = 'USER_INPUT' THEN ${sqlNulSafeText('COALESCE(fts_text, raw_text)')} ELSE ${sqlNulSafeText('raw_text')} END AS selected_text
        FROM steps
        WHERE ${conditions.join(' AND ')}
        ORDER BY step_index ASC
@@ -241,7 +242,7 @@ export function readTranscriptSteps(params, envOpts = {}) {
     const hasMore = rows.length > MAX_READ_STEPS_RETURN;
     const pageRows = hasMore ? rows.slice(0, MAX_READ_STEPS_RETURN) : rows;
     const nextStep = selection.mode === 'range' && hasMore ? Number(rows[MAX_READ_STEPS_RETURN].step_index) : null;
-    const texts = pageRows.map((r) => (typeof r.selected_text === 'string' ? r.selected_text : ''));
+    const texts = pageRows.map((r) => decodeSqlText(r.selected_text) ?? '');
     const caps = pageRows.length > 0 ? allocateWaterFillingCaps(texts, maxChars) : [];
     let anyTruncated = false;
 
@@ -315,7 +316,7 @@ export function getTranscriptTimeline(params, envOpts = {}) {
     appendSourceRootFilter(conditions, sqlParams, source);
 
     const { sync, rows, stats } = readConsistentSession(db, conversationId, envOpts, source, deadlineAt, () => db.prepare(
-      `SELECT step_index, created_at, source, type, preview_text, files_json, raw_text
+      `SELECT step_index, created_at, source, type, ${sqlNulSafeText('preview_text')} AS preview_text, files_json, ${sqlNulSafeText('raw_text')} AS raw_text
        FROM steps
        WHERE ${conditions.join(' AND ')}
        ORDER BY step_index DESC
@@ -340,14 +341,15 @@ export function getTranscriptTimeline(params, envOpts = {}) {
     touchSessionAccess(db, [conversationId]);
 
     const entries = rows.map((row) => {
-      const normalized = typeof row.preview_text === 'string' ? row.preview_text.replace(/\s+/g, ' ').trim() : '';
+      const prevDecoded = decodeSqlText(row.preview_text), rawDecoded = decodeSqlText(row.raw_text);
+      const normalized = typeof prevDecoded === 'string' ? prevDecoded.replace(/\s+/g, ' ').trim() : '';
       const summary = normalized.length > 220 ? `${safeSlice(normalized, 0, 217).trimEnd()}...` : normalized;
       return {
         step_index: Number(row.step_index),
         created_at: row.created_at,
         source: row.source,
         type: row.type,
-        chars: typeof row.raw_text === 'string' ? row.raw_text.length : 0,
+        chars: typeof rawDecoded === 'string' ? rawDecoded.length : 0,
         summary,
         files: safeParseFilesJson(row.files_json),
       };

@@ -32,6 +32,20 @@ function makeSandbox(t, prefix = 'agy-ctx-sem-') {
   return { root, brainDir, dataDir };
 }
 
+function trackAndCloseServer(t, server) {
+  const sockets = new Set();
+  server.on('connection', (sock) => {
+    sockets.add(sock);
+    sock.on('close', () => sockets.delete(sock));
+  });
+  t.after(() => {
+    for (const s of sockets) s.destroy();
+    server.closeAllConnections?.();
+    server.closeIdleConnections?.();
+    return new Promise((resolve) => server.close(() => resolve()));
+  });
+}
+
 function writeTranscript(brainDir, convId, records) {
   const logsDir = join(brainDir, convId, '.system_generated', 'logs');
   mkdirSync(logsDir, { recursive: true });
@@ -81,7 +95,7 @@ async function startMockEmbeddingServer(t, mode = 'openai') {
   });
 
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
+  trackAndCloseServer(t, server);
   const addr = server.address();
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
@@ -144,7 +158,7 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
       res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0, 0] }] }));
     });
     await new Promise(resolve => destServer.listen(0, '127.0.0.1', resolve));
-    t.after(() => new Promise(resolve => destServer.close(resolve)));
+    trackAndCloseServer(t, destServer);
     const destUrl = `http://127.0.0.1:${destServer.address().port}/v1/embeddings`;
 
     for (const statusCode of [302, 307]) {
@@ -160,7 +174,9 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
         () => embedTexts(['database'], redirCfg),
         err => err && err.code === 'EMBEDDING_REQUEST_FAILED',
       );
-      await new Promise(resolve => redirector.close(resolve));
+      redirector.closeAllConnections?.();
+      redirector.closeIdleConnections?.();
+      await new Promise(resolve => redirector.close(() => resolve()));
     }
     assert.equal(destHits, 0);
 
@@ -185,7 +201,7 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
         });
       });
       await new Promise(resolve => raceServer.listen(0, '127.0.0.1', resolve));
-      t.after(() => new Promise(resolve => raceServer.close(resolve)));
+      trackAndCloseServer(t, raceServer);
 
       const envOpts = {
         brainDir,
@@ -343,7 +359,7 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
       res.end(JSON.stringify({ data: [{ index: 0, embedding: [1, 0, 0] }], padding: 'P'.repeat(2_200_000) }));
     });
     await new Promise(resolve => hugeServer.listen(0, '127.0.0.1', resolve));
-    t.after(() => new Promise(resolve => hugeServer.close(resolve)));
+    trackAndCloseServer(t, hugeServer);
     const hugeCfg = resolveSemanticConfig({
       env: { AGY_CONTEXT_EMBEDDING_ENDPOINT: `http://127.0.0.1:${hugeServer.address().port}/v1/embeddings` },
     });
@@ -383,7 +399,7 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
         });
       });
       await new Promise(resolve => raceShaServer.listen(0, '127.0.0.1', resolve));
-      t.after(() => new Promise(resolve => raceShaServer.close(resolve)));
+      trackAndCloseServer(t, raceShaServer);
 
       const envOpts = {
         brainDir,
@@ -458,7 +474,7 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
         });
       });
       await new Promise(resolve => switchServer.listen(0, '127.0.0.1', resolve));
-      t.after(() => new Promise(resolve => switchServer.close(resolve)));
+      trackAndCloseServer(t, switchServer);
 
       const switchedRes = await searchSemanticCandidates(
         db,
@@ -503,10 +519,7 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
       syncConversationSteps(db, stallCid, { brainRoots, dataDir, source: 'cli' });
 
       let reqNo = 0;
-      const openSockets = new Set();
       const stallServer = http.createServer((req, res) => {
-        openSockets.add(req.socket);
-        req.socket.on('close', () => openSockets.delete(req.socket));
         let body = '';
         req.setEncoding('utf8');
         req.on('data', c => { body += c; });
@@ -522,10 +535,7 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
         });
       });
       await new Promise(resolve => stallServer.listen(0, '127.0.0.1', resolve));
-      t.after(() => {
-        for (const s of openSockets) s.destroy();
-        return new Promise(resolve => stallServer.close(resolve));
-      });
+      trackAndCloseServer(t, stallServer);
 
       const stallCfg = resolveSemanticConfig({
         env: { AGY_CONTEXT_EMBEDDING_ENDPOINT: `http://127.0.0.1:${stallServer.address().port}/v1/embeddings`, AGY_CONTEXT_EMBEDDING_MODEL: 'mock-stall' },
@@ -611,7 +621,7 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
       });
     });
     await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
-    t.after(() => srv.close());
+    trackAndCloseServer(t, srv);
     const addr = srv.address();
     const envOpts = {
       brainDir,
@@ -655,7 +665,7 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
         });
       });
       await new Promise((resolve) => s.listen(0, '127.0.0.1', resolve));
-      t.after(() => s.close());
+      trackAndCloseServer(t, s);
       return `http://127.0.0.1:${s.address().port}/v1/embeddings`;
     };
     const ep1 = await mkVecServer([1, 0, 0]);
@@ -681,7 +691,7 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
         });
       });
       await new Promise((resolve) => routeServer.listen(0, '127.0.0.1', resolve));
-      t.after(() => routeServer.close());
+      trackAndCloseServer(t, routeServer);
       const routeBase = `http://127.0.0.1:${routeServer.address().port}/v1/embeddings`;
       const qA = await searchSemanticCandidates(dbEp, [epCid], 'q', {}, { brainDir, dataDir, env: { AGY_CONTEXT_EMBEDDING_ENDPOINT: `${routeBase}?route=a`, AGY_CONTEXT_EMBEDDING_MODEL: 'route-model' } });
       assert.equal(qA.total_matches, 1);
@@ -717,7 +727,7 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
         });
       });
       await new Promise((resolve) => raceServer.listen(0, '127.0.0.1', resolve));
-      t.after(() => raceServer.close());
+      trackAndCloseServer(t, raceServer);
       const raceBase = `http://127.0.0.1:${raceServer.address().port}`;
       const envSlowA = { brainDir, dataDir, env: { AGY_CONTEXT_EMBEDDING_ENDPOINT: `${raceBase}/slow-a`, AGY_CONTEXT_EMBEDDING_MODEL: 'race-model' } };
       const envFastB = { brainDir, dataDir, env: { AGY_CONTEXT_EMBEDDING_ENDPOINT: `${raceBase}/fast-b`, AGY_CONTEXT_EMBEDDING_MODEL: 'race-model' } };
@@ -768,7 +778,7 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
         res.end('{ not valid json SECRET_BODY_TOKEN');
       });
       await new Promise((resolve) => badBodyServer.listen(0, '127.0.0.1', resolve));
-      t.after(() => badBodyServer.close());
+      trackAndCloseServer(t, badBodyServer);
       await assert.rejects(
         () => searchSemanticCandidates(dbEp, [epCid], 'q', {}, {
           brainDir,
@@ -855,7 +865,7 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
           ['dns-timeout'],
           { enabled: true, endpoint: 'http://localhost:11434/v1/embeddings', model: 'dns-model', timeout_ms: 500, allow_remote: false },
           Date.now() + 40,
-          { lookupImpl: () => new Promise(() => {}) },
+          { lookupImpl: () => new Promise((resolve) => setTimeout(resolve, 5_000).unref()) },
         ),
         (err) => err?.code === 'EMBEDDING_TIMEOUT',
       );
@@ -914,35 +924,38 @@ describe('semantic loopback SSRF guard, vector cache & hybrid RRF contracts', ()
       const seenInputs = [];
       let swFlipped = false;
       const { db: dbSw } = openIndexDb(swEnv);
-      t.after(() => closeDbQuietly(dbSw));
-      const swServer = http.createServer((req, res) => {
-        let body = '';
-        req.setEncoding('utf8');
-        req.on('data', c => { body += c; });
-        req.on('end', () => {
-          const parsed = JSON.parse(body || '{}');
-          const inputs = Array.isArray(parsed.input) ? parsed.input : [String(parsed.input || '')];
-          seenInputs.push(...inputs);
-          if (!swFlipped) {
-            swFlipped = true;
-            syncConversationSteps(dbSw, swCid, { ...swEnv, source: 'cli' });
-          }
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ data: inputs.map((txt, idx) => ({ index: idx, embedding: textToVec(txt) })) }));
+      try {
+        const swServer = http.createServer((req, res) => {
+          let body = '';
+          req.setEncoding('utf8');
+          req.on('data', c => { body += c; });
+          req.on('end', () => {
+            const parsed = JSON.parse(body || '{}');
+            const inputs = Array.isArray(parsed.input) ? parsed.input : [String(parsed.input || '')];
+            seenInputs.push(...inputs);
+            if (!swFlipped) {
+              swFlipped = true;
+              syncConversationSteps(dbSw, swCid, { ...swEnv, source: 'cli' });
+            }
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ data: inputs.map((txt, idx) => ({ index: idx, embedding: textToVec(txt) })) }));
+          });
         });
-      });
-      await new Promise(resolve => swServer.listen(0, '127.0.0.1', resolve));
-      t.after(() => { swServer.closeAllConnections?.(); swServer.close(); });
+        await new Promise(resolve => swServer.listen(0, '127.0.0.1', resolve));
+        trackAndCloseServer(t, swServer);
 
-      const swRes = await searchTranscripts(
-        { conversation_id: swCid, source: 'all', mode: 'semantic', query: 'Desktop' },
-        { ...swEnv, env: { AGY_CONTEXT_EMBEDDING_ENDPOINT: `http://127.0.0.1:${swServer.address().port}/v1/embeddings`, AGY_CONTEXT_EMBEDDING_MODEL: 'r26-sw' } },
-      );
-      assert.equal(swFlipped, true);
-      assert.deepEqual(seenInputs, ['Desktop']);
-      assert.equal(swRes.ok, false);
-      assert.equal(swRes.reason, 'TIMED_OUT');
-      assert.equal(swRes.sessions_searched, 0);
+        const swRes = await searchTranscripts(
+          { conversation_id: swCid, source: 'all', mode: 'semantic', query: 'Desktop' },
+          { ...swEnv, env: { AGY_CONTEXT_EMBEDDING_ENDPOINT: `http://127.0.0.1:${swServer.address().port}/v1/embeddings`, AGY_CONTEXT_EMBEDDING_MODEL: 'r26-sw' } },
+        );
+        assert.equal(swFlipped, true);
+        assert.deepEqual(seenInputs, ['Desktop']);
+        assert.equal(swRes.ok, false);
+        assert.equal(swRes.reason, 'TIMED_OUT');
+        assert.equal(swRes.sessions_searched, 0);
+      } finally {
+        closeDbQuietly(dbSw);
+      }
 
       // R26: ECONNREFUSED multi-target retry respects remaining absolute deadlineAt
       const net = await import('node:net');

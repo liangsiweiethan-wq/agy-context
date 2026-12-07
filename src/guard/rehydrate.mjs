@@ -208,7 +208,13 @@ export function resolveForkAncestors(fullSource, cachedAncestors = null, opts = 
 
 function extractApplyEditsPaths(cwdRaw, editsRaw) {
   const [cwd, edits] = [unwrapArg(cwdRaw), unwrapArg(editsRaw)];
-  return Array.isArray(edits) ? edits.map((ed) => (typeof ed?.path === 'string' && ed.path ? (path.isAbsolute(ed.path) ? ed.path : (typeof cwd === 'string' && cwd ? path.resolve(cwd, ed.path) : '')) : '')).filter(isEligiblePath) : [];
+  const resolveEditPath = (rawPath) => {
+    if (typeof rawPath !== 'string' || !rawPath) return '';
+    if (rawPath.startsWith('/') || rawPath.startsWith('\\') || /^[A-Za-z]:[/\\]/.test(rawPath) || path.isAbsolute(rawPath)) return rawPath;
+    if (typeof cwd !== 'string' || !cwd) return '';
+    return cwd.startsWith('/') && !cwd.startsWith('//') ? path.posix.resolve(cwd, rawPath.replace(/\\/g, '/')) : path.resolve(cwd, rawPath);
+  };
+  return Array.isArray(edits) ? edits.map((ed) => resolveEditPath(ed?.path)).filter(isEligiblePath) : [];
 }
 
 function extractModifiedPaths(tc) {

@@ -3,6 +3,7 @@ import { validateConversationId } from '../core/paths.mjs';
 import { refreshSessionCatalog } from '../index/catalog.mjs';
 import { closeDbQuietly, openIndexDb, pruneIndexedStepsIfNeeded, touchSessionAccess } from '../index/db.mjs';
 import { syncConversationSteps } from '../index/sync.mjs';
+import { decodeSqlText, sqlNulSafeText } from '../core/sqlite.mjs';
 import { resolveSemanticConfig } from '../semantic/provider.mjs';
 import { searchSemanticCandidates } from '../semantic/vector.mjs';
 import { appendCommonSqlFilters, buildSearchCandidate, fuseWithRrf, makeRegexSnippet, makeSnippet, rankCandidates } from './rank.mjs';
@@ -169,13 +170,13 @@ function executeGlobalFtsPlan(db, targetIds, plan, opts) {
     if (branchSqlCount === 0) continue;
 
     const bumpCount = (r) => { const k = stepKey(r); branchCountByKey.set(k, (branchCountByKey.get(k) ?? 0) + 1); };
-    const selectCols = `s.conversation_id, s.step_index, s.source, s.type, s.created_at, s.raw_text, COALESCE(s.fts_text, s.raw_text) AS fts_text, s.files_json, ${scoreSelect}`;
+    const selectCols = `s.conversation_id, s.step_index, s.source, s.type, s.created_at, ${sqlNulSafeText('s.raw_text')} AS raw_text, ${sqlNulSafeText('COALESCE(s.fts_text, s.raw_text)')} AS fts_text, s.files_json, ${scoreSelect}`;
     const orderByRel = ftsMatch ? 'ORDER BY bm25(steps_fts) ASC, s.step_index DESC' : 'ORDER BY bm25_score ASC, s.step_index DESC';
     const fetched = queryBranchRows(db, { selectCols, fromSql, whereSql, scoreParams, baseParams, orderByRel }, { sort, isMultiBranch, candidateLimit, branchSqlCount, hasLongCjk: longCjkGroups.length > 0, bumpCount });
     if (fetched.partial) partial = true;
     if (fetched.countedViaSql) { singleBranchTotal = fetched.branchTotal; countedViaSql = true; }
 
-    let rows = fetched.rows;
+    let rows = fetched.rows.map((r) => ({ ...r, raw_text: decodeSqlText(r.raw_text) ?? '', fts_text: decodeSqlText(r.fts_text) ?? '' }));
     if (longCjkGroups.length > 0) { rows = rows.filter((r) => rowPassesChecks(r, singleCjkChars, longCjkGroups, isExpanded)); rows.forEach(bumpCount); }
 
     const scored = rows.map((row) => ({ row, rawNeg: ftsMatch ? Math.max(0, -Number(row.bm25_score ?? 0) || 0) : singleCjkChars.reduce((acc, ch) => acc + countOccurrences(row.fts_text ?? '', ch), 0) }));
@@ -222,16 +223,18 @@ function executeGlobalRegex(db, targetIds, cfg, sessionMetaById) {
     while (Date.now() < cfg.deadlineAt && scannedRows <= MAX_REGEX_SCAN_ROWS) {
       const want = Math.min(REGEX_BATCH_SIZE, MAX_REGEX_SCAN_ROWS - scannedRows + 1);
       const conds = cursorId !== null ? [...baseConds, 's.id < ?'] : baseConds, params = cursorId !== null ? [...baseParams, cursorId] : baseParams;
-      const stmt = db.prepare(`SELECT s.id, s.conversation_id, s.step_index, s.source, s.type, s.created_at, s.files_json, LENGTH(CAST(s.raw_text AS BLOB)) AS raw_bytes, CASE WHEN LENGTH(CAST(s.raw_text AS BLOB)) <= ? THEN s.raw_text END AS raw_text, CASE WHEN LENGTH(CAST(COALESCE(s.fts_text, s.raw_text) AS BLOB)) <= ? THEN COALESCE(s.fts_text, s.raw_text) END AS fts_text FROM steps s WHERE ${conds.join(' AND ')} ORDER BY s.id DESC LIMIT ?`);
+      const stmt = db.prepare(`SELECT s.id, s.conversation_id, s.step_index, s.source, s.type, s.created_at, s.files_json, LENGTH(CAST(s.raw_text AS BLOB)) AS raw_bytes, LENGTH(CAST(COALESCE(s.fts_text, s.raw_text) AS BLOB)) AS fts_bytes, CASE WHEN LENGTH(CAST(s.raw_text AS BLOB)) <= ? THEN ${sqlNulSafeText('s.raw_text')} END AS raw_text, CASE WHEN LENGTH(CAST(COALESCE(s.fts_text, s.raw_text) AS BLOB)) <= ? THEN ${sqlNulSafeText('COALESCE(s.fts_text, s.raw_text)')} END AS fts_text FROM steps s WHERE ${conds.join(' AND ')} ORDER BY s.id DESC LIMIT ?`);
       const rowById = new Map(), items = [];
       let batchFetched = 0;
       for (const row of stmt.iterate(MAX_REGEX_BLOB_BYTES, MAX_REGEX_BLOB_BYTES, ...params, want)) {
         batchFetched += 1;
         if (scannedRows >= MAX_REGEX_SCAN_ROWS) { capped = true; break; }
-        if (Number(row.raw_bytes ?? 0) > MAX_REGEX_BLOB_BYTES || (cfg.includeSystem && row.raw_text === null) || (!cfg.includeSystem && row.fts_text === null)) { capped = true; break; }
-        const searchable = cfg.includeSystem ? (row.raw_text ?? '') : (typeof row.fts_text === 'string' ? row.fts_text : '');
-        const rawChars = typeof row.raw_text === 'string' ? row.raw_text.length : Number(row.raw_bytes ?? 0);
-        const rowChars = Math.max(searchable.length, rawChars);
+        const rawBytes = Number(row.raw_bytes ?? 0), ftsBytes = Number(row.fts_bytes ?? rawBytes);
+        if (rawBytes > MAX_REGEX_BLOB_BYTES || ftsBytes > MAX_REGEX_BLOB_BYTES || (cfg.includeSystem && row.raw_text === null) || (!cfg.includeSystem && row.fts_text === null)) { capped = true; break; }
+        const rawDecoded = decodeSqlText(row.raw_text), ftsDecoded = decodeSqlText(row.fts_text);
+        const searchable = cfg.includeSystem ? (rawDecoded ?? '') : (ftsDecoded ?? '');
+        const rawChars = Math.max(rawDecoded ? rawDecoded.length : 0, rawBytes);
+        const rowChars = Math.max(searchable.length, rawChars, ftsBytes);
         if (scannedChars + rowChars > MAX_REGEX_SCAN_CHARS) { capped = true; break; }
         cursorId = Number(row.id); scannedRows += 1; scannedChars += rowChars;
         rowById.set(cursorId, { row: { ...row, chars: rawChars }, searchable });

@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync, closeSync, constants as fsConstants, fstatSync, lstatSync,
-  openSync, readdirSync, readSync, renameSync, unlinkSync, writeFileSync,
+  openSync, readdirSync, readSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { clampInt, makeCodedError } from './config.mjs';
 
 const MAX_BUSY_TIMEOUT_MS = 30000;
@@ -68,9 +68,42 @@ export function stripSqlComments(sql, maskQuotes = false) {
   return out;
 }
 
+/** Wrap SQLite TEXT expression to return BLOB losslessly when embedded NUL bytes exist (Node 22 fix). */
+export function sqlNulSafeText(expr) {
+  return `CASE WHEN INSTR(CAST(${expr} AS BLOB), X'00') > 0 THEN CAST(${expr} AS BLOB) ELSE ${expr} END`;
+}
+
+/** Decode SQLite TEXT or BLOB (Uint8Array/ArrayBuffer) returned by sqlNulSafeText. */
+export function decodeSqlText(val) {
+  if (typeof val === 'string') return val;
+  if (ArrayBuffer.isView(val)) return Buffer.from(val.buffer, val.byteOffset, val.byteLength).toString('utf8');
+  if (val instanceof ArrayBuffer) return Buffer.from(val).toString('utf8');
+  return null;
+}
+
+/** Return the path of any existing non-directory ancestor of `targetPath` (maps Windows ENOENT -> ENOTDIR). */
+export function findNonDirAncestor(targetPath) {
+  let probe = dirname(resolve(targetPath));
+  while (true) {
+    const st = lstatOrNull(probe);
+    if (st) {
+      if (!st.isSymbolicLink()) return st.isDirectory() ? null : probe;
+      try { return statSync(probe).isDirectory() ? null : probe; } catch (err) {
+        return err && (err.code === 'ENOTDIR' || err.code === 'ENOENT') ? probe : null;
+      }
+    }
+    const parent = dirname(probe);
+    if (parent === probe) return null;
+    probe = parent;
+  }
+}
+
 function lstatStrictOrMissing(filePath, invalidCode) {
   try { return lstatSync(filePath); } catch (err) {
-    if (err && err.code === 'ENOENT') return null;
+    if (err && err.code === 'ENOENT') {
+      if (findNonDirAncestor(filePath)) throw makeCodedError(`Invalid path component (not a directory): ${filePath}`, invalidCode);
+      return null;
+    }
     if (err && err.code === 'ENOTDIR') throw makeCodedError(`Invalid path component (not a directory): ${filePath}`, invalidCode);
     throw err;
   }

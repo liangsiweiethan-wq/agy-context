@@ -2,7 +2,7 @@ import { chmodSync, lstatSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { PLUGIN_ID, SCHEMA_VERSION, isPlainObject, makeCodedError, resolveRuntimeConfig } from '../core/config.mjs';
 import { assertDataOutsideBrainDirs, collectCandidateBrainRoots, enforcePrivateDbModes, ensurePrivateDataDir, resolveDataDir, resolveIndexDbPath } from '../core/paths.mjs';
-import { applyBasePragmas, assertDbFilesSafe, isGenuineCorruptionError, isSqliteBusyOrLocked, recoverCorruptDbSafely, stripSqlComments } from '../core/sqlite.mjs';
+import { applyBasePragmas, assertDbFilesSafe, findNonDirAncestor, isGenuineCorruptionError, isSqliteBusyOrLocked, recoverCorruptDbSafely, stripSqlComments } from '../core/sqlite.mjs';
 
 export { SCHEMA_VERSION };
 export const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -67,7 +67,10 @@ function lstatOrNull(filePath) {
 export function assertExistingDbPathsSafe(dataDir, dbPath) {
   let dirSt;
   try { dirSt = lstatSync(dataDir); } catch (err) {
-    if (err && err.code === 'ENOENT') return false;
+    if (err && err.code === 'ENOENT') {
+      if (findNonDirAncestor(dataDir)) throw makeCodedError(`Invalid path component (not a directory): ${dataDir}`, 'INVALID_DATA_DIR');
+      return false;
+    }
     if (err && err.code === 'ENOTDIR') throw makeCodedError(`Invalid path component (not a directory): ${dataDir}`, 'INVALID_DATA_DIR');
     throw err;
   }

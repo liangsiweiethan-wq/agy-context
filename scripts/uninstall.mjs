@@ -15,6 +15,7 @@ import { basename, dirname, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PLUGIN_ID } from '../src/core/config.mjs';
 import { assertDataOutsideBrainDirs, collectCandidateBrainRoots, collectCandidateDataDirs, pathsOverlap, resolveDataDir } from '../src/core/paths.mjs';
+import { findNonDirAncestor } from '../src/core/sqlite.mjs';
 
 function isPurgeableDbArtifact(name) {
   const lower = String(name || '').toLowerCase();
@@ -41,7 +42,12 @@ function lstatOrNull(targetPath) {
   try {
     return lstatSync(targetPath);
   } catch (err) {
-    if (err && err.code === 'ENOENT') return null;
+    if (err && err.code === 'ENOENT') {
+      if (findNonDirAncestor(targetPath)) {
+        throw new Error(`Invalid path (ancestor is not a directory): "${targetPath}"`);
+      }
+      return null;
+    }
     if (err && err.code === 'ENOTDIR') {
       throw new Error(`Invalid path (ancestor is not a directory): "${targetPath}"`);
     }

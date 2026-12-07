@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { PACKAGE_VERSION, PLUGIN_ID, SCHEMA_VERSION, isPlainObject } from '../core/config.mjs';
 import { assertDataOutsideBrainDirs, collectCandidateBrainRoots, resolveBrainRoots, resolveDataDir, resolveGuardDbPath, resolveIndexDbPath, resolveLocalReanchorPath } from '../core/paths.mjs';
-import { isGenuineCorruptionError, isSqliteBusyOrLocked } from '../core/sqlite.mjs';
+import { findNonDirAncestor, isGenuineCorruptionError, isSqliteBusyOrLocked } from '../core/sqlite.mjs';
 import { inspectGuardSchema } from '../guard/state.mjs';
 import { assertExistingDbPathsSafe, inspectSchemaState } from '../index/db.mjs';
 import { resolveSemanticConfig } from '../semantic/provider.mjs';
@@ -27,7 +27,11 @@ function statSizeSafe(filePath) {
     if (Number(st.nlink) > 1) return { exists: false, size_bytes: 0, error: 'HARDLINK_NOT_ALLOWED' };
     return { exists: true, size_bytes: st.size };
   } catch (err) {
-    if (err?.code === 'ENOENT') return { exists: false, size_bytes: 0 };
+    if (err?.code === 'ENOENT') {
+      return findNonDirAncestor(filePath)
+        ? { exists: false, size_bytes: 0, error: 'INVALID_DATA_DIR' }
+        : { exists: false, size_bytes: 0 };
+    }
     if (err?.code === 'ENOTDIR') return { exists: false, size_bytes: 0, error: 'INVALID_DATA_DIR' };
     return { exists: false, size_bytes: 0, error: err?.code || String(err?.message || err) };
   }
