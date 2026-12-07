@@ -13,6 +13,7 @@ import {
   COMPACTION_NEW_SESSION_THRESHOLD,
   WATERMARK_TIERS,
   buildMultiCompactionNotice,
+  buildSweetSpotStopPrompt,
   sendDesktopNotice,
 } from './notify.mjs';
 import {
@@ -197,16 +198,26 @@ export function runGuardHook(rawInput, env = process.env, deps = {}) {
       }
     }
 
+    const prevWarnedTier = Math.max(
+      Number.isInteger(nextState.warned_tier) ? nextState.warned_tier : 0,
+      prevState && prevState.compaction_count === 0 && nextState.compaction_count === 0 && Number.isInteger(prevState.warned_tier)
+        ? prevState.warned_tier
+        : 0,
+    );
+    nextState.warned_tier = prevWarnedTier;
+
     let watermarkNotice = null;
+    let shouldInjectSweetSpotStop = false;
     if (scan.active_tokens > 0) {
       let matchedTier = null;
       for (const tier of WATERMARK_TIERS) {
         if (scan.active_tokens >= tier.threshold) matchedTier = tier;
       }
-      if (matchedTier && matchedTier.tier > nextState.warned_tier) {
+      if (matchedTier && matchedTier.tier > prevWarnedTier) {
         nextState.warned_tier = matchedTier.tier;
         const { subtitle, body } = matchedTier.buildNotice(scan.active_tokens, scan.compaction_count);
         watermarkNotice = { subtitle, body };
+        shouldInjectSweetSpotStop = prevWarnedTier === 0 && matchedTier.tier >= 1 && nextState.compaction_count === 0;
         nextState.last_notice = {
           kind: 'watermark', at: new Date().toISOString(), tier: matchedTier.tier,
           active_tokens: scan.active_tokens, compaction_count: scan.compaction_count, subtitle, body,
@@ -220,6 +231,9 @@ export function runGuardHook(rawInput, env = process.env, deps = {}) {
     });
     if (saved.saved && watermarkNotice) {
       try { notify('agy-context', watermarkNotice.subtitle, watermarkNotice.body, env, { transcript_path: compactOpened.path }); } catch { /* notification is best-effort */ }
+      if (shouldInjectSweetSpotStop) {
+        return { injectSteps: [{ systemMessage: { systemMessage: buildSweetSpotStopPrompt(scan.active_tokens) } }] };
+      }
     }
     return {};
   } finally {

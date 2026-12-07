@@ -86,7 +86,7 @@ A **zero-dependency** unified memory and context-guard plugin (v2.0.0) for Antig
 
 ## MCP Tools Reference
 
-Registered in `mcp_config.json` as server `ctx` with 4 read-only, non-destructive, idempotent tools (`eager: true`; `openWorldHint: false` by default, switching to `true` on `ctx_search` only when opt-in remote HTTPS embeddings are enabled):
+Registered in `mcp_config.json` as server `ctx` with 4 read-only, non-destructive, idempotent tools (`ctx_search`/`ctx_read` with `eager: true`, and `ctx_sessions`/`ctx_timeline` with `eager: false` for lean prompt schemas; `openWorldHint: false` by default, switching to `true` on `ctx_search` only when opt-in remote HTTPS embeddings are enabled):
 
 ### 1. `ctx_sessions`
 

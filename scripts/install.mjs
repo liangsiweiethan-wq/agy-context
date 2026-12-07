@@ -93,8 +93,14 @@ export function validatePluginPayloads(rootDir) {
   if (!ctx || ctx.command !== 'node' || !Array.isArray(ctx.args) || ctx.args.length !== 1 || ctx.args[0] !== '${PLUGIN_ROOT}/src/mcp/server.mjs') {
     throw new Error('mcp_config.json must define mcpServers.ctx with "${PLUGIN_ROOT}/src/mcp/server.mjs".');
   }
-  for (const tool of ['ctx_sessions', 'ctx_search', 'ctx_read', 'ctx_timeline']) {
-    if (ctx.tools?.[tool]?.eager !== true) throw new Error(`mcp_config.json tool "${tool}" must set "eager": true.`);
+  const toolKeys = ctx.tools && typeof ctx.tools === 'object' && !Array.isArray(ctx.tools) ? Object.keys(ctx.tools) : [];
+  if (toolKeys.length !== 4) {
+    throw new Error(`mcp_config.json tools (${toolKeys.join(',')}) must declare exactly the 4 ctx_* tools.`);
+  }
+  for (const [tool, expectedEager] of [['ctx_sessions', false], ['ctx_search', true], ['ctx_read', true], ['ctx_timeline', false]]) {
+    if (ctx.tools?.[tool]?.eager !== expectedEager) {
+      throw new Error(`mcp_config.json tool "${tool}" must set "eager": ${expectedEager}.`);
+    }
   }
   const { parsed: hooks } = readStrictRegularJson(join(rootDir, 'hooks.json'), 'hooks.json');
   const preInv = hooks?.[PLUGIN_ID]?.PreInvocation;

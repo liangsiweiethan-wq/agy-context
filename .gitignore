@@ -16,3 +16,4 @@ node_modules/
 *.quarantine.lock*
 tmp/
 dist-bundle/
+.agents/

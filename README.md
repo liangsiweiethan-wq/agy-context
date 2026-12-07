@@ -87,7 +87,7 @@
 
 ## MCP 工具参考
 
-通过 `mcp_config.json` 注册名为 `ctx` 的本地 stdio MCP 服务（4 个工具均设为 `eager: true`，且全部声明 `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`；默认 `openWorldHint: false`，仅当 `ctx_search` 启用非环回远端 HTTPS 嵌入时动态声明 `openWorldHint: true`）：
+通过 `mcp_config.json` 注册名为 `ctx` 的本地 stdio MCP 服务（`ctx_search`/`ctx_read` 设为 `eager: true`，`ctx_sessions`/`ctx_timeline` 设为 `eager: false` 按需懒加载以压低常驻 schema 体积；4 个工具全部声明 `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`；默认 `openWorldHint: false`，仅当 `ctx_search` 启用非环回远端 HTTPS 嵌入时动态声明 `openWorldHint: true`）：
 
 ### 1. `ctx_sessions`
 

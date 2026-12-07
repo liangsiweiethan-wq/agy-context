@@ -386,7 +386,7 @@ export function scanTranscript(fdOrPath, prevState = {}, opts = {}) {
       if (stepIdx > maxStep) maxStep = stepIdx;
       if (obj.type === 'CHECKPOINT') { if (latestCp === null || stepIdx < 0 || stepIdx !== latestCp) compactionCount += 1; latestCp = stepIdx; activeTokens = 0; warnedTier = 0; }
       else if (obj.type === 'PLANNER_RESPONSE') { const tok = (Number(obj.input_tokens) || 0) + (Number(obj.cache_read_tokens) || 0); if (tok > 0) activeTokens = tok; }
-      else if (obj.type === 'SYSTEM_MESSAGE' && latestCp !== null) { const c = String(obj.content || ''); if (c.includes(MARKER_PREFIX) || c.includes(LEGACY_MARKER_PREFIX)) alreadyMarkedCp = latestCp; }
+      else if (obj.type === 'SYSTEM_MESSAGE' && latestCp !== null) { const c = String(obj.content || ''); if (c.includes(MARKER_PREFIX) || c.includes(LEGACY_MARKER_PREFIX) || c.includes('[AGY-AUTO-COMPACT REHYDRATE')) alreadyMarkedCp = latestCp; }
     } });
     const prefixSha = res.timed_out ? (prev.prefix_sha256 || '') : (res.next_byte_offset > 0 ? activeHash.digest('hex') : EMPTY_SHA256);
     return baseState({

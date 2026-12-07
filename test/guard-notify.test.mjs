@@ -18,7 +18,7 @@ import {
 import { appendJsonl, makeTempDir, writeJsonl } from './helpers/sandbox.mjs';
 
 describe('guard watermark notices, multi-compaction alerts & legacy state migration', () => {
-  it('3. Watermark alerts fire once per tier (150k/280k/400k) with zero injectSteps and reset on CHECKPOINT', (t) => {
+  it('3. Watermark alerts fire once per tier (150k/280k/400k), inject once at >=150k before compaction, and reset on CHECKPOINT', (t) => {
     assert.deepEqual(WATERMARK_TIERS.map(tier => tier.threshold), [150_000, 280_000, 400_000]);
     const tmp = makeTempDir(t, 'agy-ctx-guard-');
     const brainDir = join(tmp, 'brain');
@@ -41,7 +41,11 @@ describe('guard watermark notices, multi-compaction alerts & legacy state migrat
     assert.equal(spy.notices.length, 0);
 
     appendJsonl(tpath, [{ step_index: 2, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 150000 }]);
-    assert.deepEqual(runGuardHook(payload, env, spy.deps), {});
+    const first150k = runGuardHook(payload, env, spy.deps);
+    assert.equal(first150k.injectSteps?.length, 1);
+    assertNoMetadata(first150k);
+    assert.ok(first150k.injectSteps[0].systemMessage.systemMessage.includes('150k+'));
+    assert.ok(first150k.injectSteps[0].systemMessage.systemMessage.includes('/compact'));
     assert.equal(spy.notices.length, 1);
     assert.ok(spy.notices[0].subtitle.includes('155k'));
 
@@ -70,6 +74,40 @@ describe('guard watermark notices, multi-compaction alerts & legacy state migrat
     assert.deepEqual(runGuardHook(payload, env, spy.deps), {});
     assert.equal(spy.notices.length, 5);
     assert.ok(spy.notices[4].subtitle.includes('155k'));
+
+    const tDirect = join(brainDir, 'cid-direct280k', '.system_generated', 'logs', 'transcript.jsonl');
+    const payloadDirect = JSON.stringify({ conversationId: 'cid-direct280k', transcriptPath: tDirect });
+    writeJsonl(tDirect, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\njump direct\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 280000 },
+    ]);
+    const directOut = runGuardHook(payloadDirect, env, spy.deps);
+    assert.equal(directOut.injectSteps?.length, 1);
+    assertNoMetadata(directOut);
+    appendJsonl(tDirect, [{ step_index: 2, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 400000 }]);
+    assert.deepEqual(runGuardHook(payloadDirect, env, spy.deps), {});
+
+    // Rewrite prefix while still uncompacted preserves warned_tier so 150k prompt never repeats,
+    // even across an intermediate empty (0-byte) or USER_INPUT-only rewrite with active_tokens=0.
+    writeFileSync(tDirect, '', 'utf8');
+    assert.deepEqual(runGuardHook(payloadDirect, env, spy.deps), {});
+    writeJsonl(tDirect, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nrewritten start\n</USER_REQUEST>' },
+    ]);
+    assert.deepEqual(runGuardHook(payloadDirect, env, spy.deps), {});
+    appendJsonl(tDirect, [
+      { step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 160000 },
+    ]);
+    assert.deepEqual(runGuardHook(payloadDirect, env, spy.deps), {});
+
+    // Upgrade continuity: existing [AGY-AUTO-COMPACT REHYDRATE marker marks checkpoint handled.
+    const tAc = join(brainDir, 'cid-ac-marked', '.system_generated', 'logs', 'transcript.jsonl');
+    writeJsonl(tAc, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nac task\n</USER_REQUEST>' },
+      { step_index: 1, type: 'CHECKPOINT', content: 'cp' },
+      { step_index: 2, type: 'SYSTEM_MESSAGE', content: '[AGY-AUTO-COMPACT REHYDRATE v2 | checkpoint=1 | compactions=1]' },
+    ]);
+    assert.deepEqual(runGuardHook(JSON.stringify({ conversationId: 'cid-ac-marked', transcriptPath: tAc }), env, spy.deps), {});
   });
 
   it('4. Multi-compaction >=2 triggers alert, slimming, and one-time legacy state JSON migration', (t) => {

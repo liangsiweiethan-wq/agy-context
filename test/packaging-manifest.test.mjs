@@ -51,11 +51,31 @@ describe('packaging manifest, check.mjs & hook-precedence contracts', () => {
     writeFileSync(join(badRepo, 'rules', 'AGENTS.md'), '---\ntitle: invalid\n---\nrule\n', 'utf8');
     writeFileSync(join(badRepo, 'skills', 'context-recovery', 'SKILL.md'), '# missing frontmatter\n', 'utf8');
 
-    const badRes = await runCheck({ repoRoot: badRepo });
-    assert.equal(badRes.ok, false);
-    assert.ok(badRes.errors.some(e => e.includes('frontmatter')));
-    assert.ok(badRes.errors.some(e => e.includes('scripts/big-script.mjs')));
-    assert.ok(badRes.errors.some(e => e.includes('test/big.test.mjs')));
+    const badVerify = await runCheck({ repoRoot: badRepo });
+    assert.equal(badVerify.ok, false);
+    assert.ok(badVerify.errors.some(e => e.includes('frontmatter')));
+    assert.ok(badVerify.errors.some(e => e.includes('scripts/big-script.mjs')));
+    assert.ok(badVerify.errors.some(e => e.includes('test/big.test.mjs')));
+
+    // Isolated clean repo copy proves eager mismatch fails independently of TOOL_DEFINITIONS.
+    const badEagerRepo = join(sandbox, 'bad-eager-repo');
+    cpSync(REPO_ROOT, badEagerRepo, {
+      recursive: true,
+      filter: src => !['.git', 'node_modules', 'test', '.github', '.agents'].includes(basename(src)),
+    });
+    const eagerMcpPath = join(badEagerRepo, 'mcp_config.json');
+    const badMcpCfg = JSON.parse(readFileSync(eagerMcpPath, 'utf8'));
+    badMcpCfg.mcpServers.ctx.tools.ctx_search.eager = false;
+    writeFileSync(eagerMcpPath, `${JSON.stringify(badMcpCfg, null, 2)}\n`, 'utf8');
+    const badEagerRes = await runCheck({ repoRoot: badEagerRepo });
+    assert.equal(badEagerRes.ok, false);
+    assert.ok(badEagerRes.errors.some(e => e.includes('mcp_config.json')));
+    assert.throws(() => validatePluginPayloads(badEagerRepo), /mcp_config\.json/);
+    badMcpCfg.mcpServers.ctx.tools.ctx_search.eager = true;
+    badMcpCfg.mcpServers.ctx.tools.ctx_sessions.eager = true;
+    writeFileSync(eagerMcpPath, `${JSON.stringify(badMcpCfg, null, 2)}\n`, 'utf8');
+    assert.equal((await runCheck({ repoRoot: badEagerRepo })).ok, false);
+    assert.throws(() => validatePluginPayloads(badEagerRepo), /mcp_config\.json/);
   });
 
   it('enforces Gate 2 hooks.json no-cwd-fallback precedence and install/verify rejection of dot root', async (t) => {

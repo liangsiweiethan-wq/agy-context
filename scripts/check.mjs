@@ -121,8 +121,14 @@ export async function runCheck({
     const defNames = Array.isArray(toolsMod.TOOL_DEFINITIONS) ? toolsMod.TOOL_DEFINITIONS.map(t => t.name) : [];
     const cfgTools = ctxServer?.tools && typeof ctxServer.tools === 'object' ? ctxServer.tools : {};
     const cfgNames = Object.keys(cfgTools);
-    if (defNames.length !== 4 || new Set(defNames).size !== 4 || cfgNames.length !== 4 || defNames.some(n => !cfgTools[n] || cfgTools[n].eager !== true)) {
-      errors.push(`mcp_config.json eager tools (${cfgNames.join(',')}) must match the 4 TOOL_DEFINITIONS (${defNames.join(',')})`);
+    const eagerExpected = new Set(['ctx_search', 'ctx_read']);
+    if (
+      defNames.length !== 4 ||
+      new Set(defNames).size !== 4 ||
+      cfgNames.length !== 4 ||
+      defNames.some(n => !cfgTools[n] || cfgTools[n].eager !== eagerExpected.has(n))
+    ) {
+      errors.push(`mcp_config.json tools (${cfgNames.join(',')}) must match TOOL_DEFINITIONS (${defNames.join(',')}) with ctx_search/ctx_read eager=true and ctx_sessions/ctx_timeline eager=false`);
     }
   } catch (err) {
     errors.push(`Failed to verify mcp_config.json / src/mcp/tools.mjs sync: ${err?.message || err}`);
