@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { PLUGIN_ID, VALID_SOURCES, isPlainObject, makeCodedError } from './config.mjs';
+import { PLUGIN_ID, VALID_SOURCES, isForeignPluginDataDir, isPlainObject, makeCodedError } from './config.mjs';
 
 export const CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
@@ -125,7 +125,7 @@ export function resolveDataDir(opts = {}) {
   return (
     pickValidPath(options.dataDir ?? options.data_dir)
     ?? pickValidPath(env.AGY_CONTEXT_DATA_DIR)
-    ?? pickValidPath(env.PLUGIN_DATA)
+    ?? (!isForeignPluginDataDir(env.PLUGIN_DATA) ? pickValidPath(env.PLUGIN_DATA) : null)
     ?? join(effApp ?? join(home, '.gemini', 'antigravity'), 'plugin_data', PLUGIN_ID)
   );
 }

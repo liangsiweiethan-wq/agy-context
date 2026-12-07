@@ -3,7 +3,7 @@ import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, re
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { PACKAGE_VERSION, PLUGIN_ID, SCHEMA_VERSION, isPlainObject } from '../core/config.mjs';
+import { PACKAGE_VERSION, PLUGIN_ID, SCHEMA_VERSION, isPlainObject, readLocalConfigFile } from '../core/config.mjs';
 import { assertDataOutsideBrainDirs, collectCandidateBrainRoots, resolveBrainRoots, resolveDataDir, resolveGuardDbPath, resolveIndexDbPath, resolveLocalReanchorPath } from '../core/paths.mjs';
 import { findNonDirAncestor, isGenuineCorruptionError, isSqliteBusyOrLocked } from '../core/sqlite.mjs';
 import { inspectGuardSchema } from '../guard/state.mjs';
@@ -173,13 +173,20 @@ export function runDoctor(opts = {}) {
     semantic = { configured: true, loopback_ok: false, allow_remote: false, error: err?.code || String(err?.message || err) };
   }
 
+  const localCfg = readLocalConfigFile(opts);
+  const localConfig = {
+    path: localCfg.path,
+    present: localCfg.present,
+    ok: localCfg.ok,
+    ...(localCfg.error ? { error: localCfg.error } : {}),
+  };
   const reanchorLocal = inspectLocalReanchorNote(resolveLocalReanchorPath(opts));
-  const ok = nodeOk && fts5Ok && autoVacuumOk && outsideBrain && indexDb.schema_ok && guardDb.guard_ok && (!semantic.configured || semantic.loopback_ok || semantic.allow_remote);
+  const ok = nodeOk && fts5Ok && autoVacuumOk && outsideBrain && indexDb.schema_ok && guardDb.guard_ok && localConfig.ok && (!semantic.configured || semantic.loopback_ok || semantic.allow_remote);
   return {
     ok, version: PACKAGE_VERSION, schema_version: SCHEMA_VERSION, node_version: nodeVersion,
     node_ok: nodeOk, sqlite_fts5_ok: fts5Ok, auto_vacuum_ok: autoVacuumOk, outside_brain_dirs: outsideBrain,
     data_dir: dataDir, brain_roots: roots, databases: { index_sqlite: indexDb, guard_sqlite: guardDb },
-    semantic, reanchor_local: reanchorLocal,
+    local_config: localConfig, semantic, reanchor_local: reanchorLocal,
   };
 }
 

@@ -199,6 +199,7 @@ export AGY_CONTEXT_EMBEDDING_ENDPOINT="http://127.0.0.1:8080/v1/embeddings"
 export AGY_CONTEXT_EMBEDDING_MODEL="bge-m3"
 ```
 
+> 可选持久化配置：也可在 `<PLUGIN_DATA>/config.local.json` 中配置非敏感语义参数（`embeddingEndpoint`、`embeddingModel`、`embeddingTimeoutMs`、`allowRemoteEmbedding`），环境变量优先级更高，且插件升级或重装会保留该文件；API Key（`AGY_CONTEXT_EMBEDDING_API_KEY`）仅支持从环境变量读取，不会从本地配置文件加载。
 > 若需要个性化本地重锚提示，可在 `<dataDir>/reanchor.local.md` 创建常规非符号链接文件（`<= 2048` 字节），守护 Hook 将优先读取该文件并在 `uninstall.mjs --purge-data` 时自动保留。
 
 ---

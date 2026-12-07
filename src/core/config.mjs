@@ -1,10 +1,13 @@
-import { readFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 
 export const PLUGIN_ID = 'agy-context';
 export const DISPLAY_NAME = 'AGY Context';
 export const MCP_SERVER_NAME = 'ctx';
 export const SCHEMA_VERSION = '2';
+export const LOCAL_CONFIG_FILENAME = 'config.local.json';
+const MAX_LOCAL_CONFIG_BYTES = 8192;
 export const MAX_RESPONSE_BYTES = 4096;
 export const LARGE_COLD_SESSION_BYTES = 25 * 1024 * 1024;
 export const WARM_LARGE_DELTA_BYTES = 2 * 1024 * 1024;
@@ -90,38 +93,114 @@ function pickConfigString(value) {
   return !trimmed || UNEXPANDED_VAR_RE.test(trimmed) ? null : trimmed;
 }
 
-function parseBoolFlag(explicitVal, envVal) {
+function parseBoolFlag(explicitVal, envVal, localVal = false) {
   if (typeof explicitVal === 'boolean') return explicitVal;
-  if (typeof explicitVal === 'string') return explicitVal.trim() === '1';
-  if (typeof envVal === 'string') return envVal.trim() === '1';
-  return false;
+  if (typeof explicitVal === 'string' && explicitVal.trim()) return explicitVal.trim() === '1';
+  if (typeof envVal === 'string' && envVal.trim()) return envVal.trim() === '1';
+  return Boolean(localVal);
 }
 
-/** Resolve runtime configuration from explicit options and AGY_CONTEXT_* environment variables. */
+/** Return true when `rawPath` ends with `.../plugin_data/<otherPlugin>` rather than `expectedPluginId`. */
+export function isForeignPluginDataDir(rawPath, expectedPluginId = PLUGIN_ID) {
+  if (typeof rawPath !== 'string') return false;
+  const trimmed = rawPath.trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return false;
+  const segments = trimmed.split(/[\\/]+/).filter(seg => seg && seg !== '.');
+  if (segments.length < 2) return false;
+  const parent = segments[segments.length - 2].toLowerCase();
+  const leaf = segments[segments.length - 1].toLowerCase();
+  return parent === 'plugin_data' && leaf !== String(expectedPluginId).toLowerCase();
+}
+
+function resolveLocalConfigDir(options, env, hasExplicitEnv) {
+  const explicitData = pickConfigString(options.dataDir) ?? pickConfigString(options.data_dir)
+    ?? pickConfigString(env.AGY_CONTEXT_DATA_DIR) ?? (!isForeignPluginDataDir(env.PLUGIN_DATA) ? pickConfigString(env.PLUGIN_DATA) : null);
+  if (explicitData) return resolve(explicitData);
+  const appData = pickConfigString(options.appDataDir) ?? pickConfigString(options.app_data_dir) ?? pickConfigString(env.ANTIGRAVITY_APP_DATA_DIR);
+  if (appData) {
+    const resolvedApp = resolve(appData);
+    const effApp = basename(resolvedApp).toLowerCase() === 'antigravity-cli' ? join(dirname(resolvedApp), 'antigravity') : resolvedApp;
+    return join(effApp, 'plugin_data', PLUGIN_ID);
+  }
+  const explicitHome = pickConfigString(options.home) ?? pickConfigString(env.HOME) ?? pickConfigString(env.USERPROFILE);
+  if (explicitHome) return join(resolve(explicitHome), '.gemini', 'antigravity', 'plugin_data', PLUGIN_ID);
+  return hasExplicitEnv ? null : join(resolve(homedir()), '.gemini', 'antigravity', 'plugin_data', PLUGIN_ID);
+}
+
+/** Safely read optional `<dataDir>/config.local.json` with O_NOFOLLOW, owner, size, and identity checks. */
+export function readLocalConfigFile(opts = {}) {
+  const options = isPlainObject(opts) ? opts : {};
+  const hasExplicitEnv = Object.hasOwn(options, 'env') && isPlainObject(options.env);
+  const env = hasExplicitEnv ? options.env : process.env;
+  const dir = resolveLocalConfigDir(options, env, hasExplicitEnv);
+  if (!dir) return { path: null, present: false, ok: true, data: {} };
+
+  const localPath = join(dir, LOCAL_CONFIG_FILENAME);
+  const fail = (error) => ({ path: localPath, present: true, ok: false, error, data: {} });
+  const missing = () => ({ path: localPath, present: false, ok: true, data: {} });
+
+  let dirStat;
+  try { dirStat = lstatSync(dir); } catch (err) {
+    return err && (err.code === 'ENOENT' || err.code === 'ENOTDIR') ? missing() : fail(err?.code || 'LOCAL_CONFIG_STAT_FAILED');
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return fail(dirStat.isSymbolicLink() ? 'SYMLINK_NOT_ALLOWED' : 'INVALID_DATA_DIR');
+
+  let st;
+  try { st = lstatSync(localPath, { bigint: true }); } catch (err) {
+    return err && (err.code === 'ENOENT' || err.code === 'ENOTDIR') ? missing() : fail(err?.code || 'LOCAL_CONFIG_STAT_FAILED');
+  }
+  if (st.isSymbolicLink()) return fail('SYMLINK_NOT_ALLOWED');
+  if (!st.isFile()) return fail('INVALID_LOCAL_CONFIG');
+  if (st.nlink > 1n) return fail('HARDLINK_NOT_ALLOWED');
+  if (st.size > BigInt(MAX_LOCAL_CONFIG_BYTES)) return fail('LOCAL_CONFIG_TOO_LARGE');
+  if (typeof process.getuid === 'function' && st.uid !== BigInt(process.getuid())) return fail('LOCAL_CONFIG_OWNER_MISMATCH');
+
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0);
+  let fd = null;
+  try {
+    try { fd = openSync(localPath, flags); } catch (err) {
+      if (err?.code === 'ELOOP') return fail('SYMLINK_NOT_ALLOWED');
+      return (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') ? missing() : fail(err?.code || 'LOCAL_CONFIG_OPEN_FAILED');
+    }
+    const fst = fstatSync(fd, { bigint: true });
+    if (!fst.isFile()) return fail('INVALID_LOCAL_CONFIG');
+    if (fst.dev !== st.dev || fst.ino !== st.ino) return fail('LOCAL_CONFIG_CHANGED');
+    if (fst.nlink > 1n) return fail('HARDLINK_NOT_ALLOWED');
+    if (fst.size > BigInt(MAX_LOCAL_CONFIG_BYTES)) return fail('LOCAL_CONFIG_TOO_LARGE');
+    if (process.platform === 'win32') {
+      const post = lstatSync(localPath, { bigint: true });
+      if (post.isSymbolicLink()) return fail('SYMLINK_NOT_ALLOWED');
+      if (!post.isFile() || post.dev !== fst.dev || post.ino !== fst.ino) return fail('LOCAL_CONFIG_CHANGED');
+    }
+    const buf = Buffer.allocUnsafe(MAX_LOCAL_CONFIG_BYTES + 1);
+    let total = 0;
+    while (total < buf.length) { const n = readSync(fd, buf, total, buf.length - total, total); if (n <= 0) break; total += n; }
+    if (total > MAX_LOCAL_CONFIG_BYTES) return fail('LOCAL_CONFIG_TOO_LARGE');
+    const raw = buf.subarray(0, total).toString('utf8').trim();
+    if (!raw) return { path: localPath, present: true, ok: true, data: {} };
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { return fail('LOCAL_CONFIG_INVALID_JSON'); }
+    return isPlainObject(parsed) ? { path: localPath, present: true, ok: true, data: parsed } : fail('LOCAL_CONFIG_INVALID_ROOT');
+  } finally {
+    if (fd !== null) try { closeSync(fd); } catch { /* best-effort close */ }
+  }
+}
+
+/** Resolve runtime configuration from explicit options, AGY_CONTEXT_* env vars, and optional config.local.json. */
 export function resolveRuntimeConfig(opts = {}) {
   const options = isPlainObject(opts) ? opts : {};
   const env = isPlainObject(options.env) ? options.env : process.env;
   const home = pickConfigString(options.home) ?? homedir();
+  const brainDir = pickConfigString(options.brainDir) ?? pickConfigString(options.brain_dir) ?? pickConfigString(env.AGY_CONTEXT_BRAIN_DIR);
+  const appDataDir = pickConfigString(options.appDataDir) ?? pickConfigString(options.app_data_dir) ?? pickConfigString(env.ANTIGRAVITY_APP_DATA_DIR);
+  const dataDir = pickConfigString(options.dataDir) ?? pickConfigString(options.data_dir)
+    ?? pickConfigString(env.AGY_CONTEXT_DATA_DIR) ?? (!isForeignPluginDataDir(env.PLUGIN_DATA) ? pickConfigString(env.PLUGIN_DATA) : null);
 
-  const brainDir =
-    pickConfigString(options.brainDir)
-    ?? pickConfigString(options.brain_dir)
-    ?? pickConfigString(env.AGY_CONTEXT_BRAIN_DIR);
-
-  const appDataDir =
-    pickConfigString(options.appDataDir)
-    ?? pickConfigString(options.app_data_dir)
-    ?? pickConfigString(env.ANTIGRAVITY_APP_DATA_DIR);
-
-  const dataDir =
-    pickConfigString(options.dataDir)
-    ?? pickConfigString(options.data_dir)
-    ?? pickConfigString(env.AGY_CONTEXT_DATA_DIR)
-    ?? pickConfigString(env.PLUGIN_DATA);
+  const localCfg = readLocalConfigFile(options);
+  const localData = localCfg.ok ? localCfg.data : {};
 
   const rawMaxMb = options.cacheMaxMb ?? options.cache_max_mb ?? env.AGY_CONTEXT_CACHE_MAX_MB;
   const cacheMaxMb = clampInt(rawMaxMb, 0, 1024 * 1024, DEFAULT_MAX_CACHE_MB);
-
   let maxCacheBytes = cacheMaxMb * 1024 * 1024;
   const explicitBytes = options.maxCacheBytes ?? options.max_cache_bytes;
   if (typeof explicitBytes === 'number' && Number.isFinite(explicitBytes) && explicitBytes >= 0) {
@@ -129,26 +208,19 @@ export function resolveRuntimeConfig(opts = {}) {
   }
 
   const noNotify = parseBoolFlag(options.noNotify ?? options.no_notify, env.AGY_CONTEXT_NO_NOTIFY);
-  const embeddingEndpoint =
-    pickConfigString(options.embeddingEndpoint)
-    ?? pickConfigString(options.embedding_endpoint)
-    ?? pickConfigString(env.AGY_CONTEXT_EMBEDDING_ENDPOINT)
-    ?? '';
-  const embeddingModel =
-    pickConfigString(options.embeddingModel)
-    ?? pickConfigString(options.embedding_model)
-    ?? pickConfigString(env.AGY_CONTEXT_EMBEDDING_MODEL)
-    ?? '';
-  const embeddingApiKey =
-    pickConfigString(options.embeddingApiKey)
-    ?? pickConfigString(options.embedding_api_key)
-    ?? pickConfigString(env.AGY_CONTEXT_EMBEDDING_API_KEY)
-    ?? '';
-  const rawTimeout = options.embeddingTimeoutMs ?? options.embedding_timeout_ms ?? env.AGY_CONTEXT_EMBEDDING_TIMEOUT_MS;
+  const embeddingEndpoint = pickConfigString(options.embeddingEndpoint) ?? pickConfigString(options.embedding_endpoint)
+    ?? pickConfigString(env.AGY_CONTEXT_EMBEDDING_ENDPOINT) ?? pickConfigString(localData.embeddingEndpoint) ?? pickConfigString(localData.embedding_endpoint) ?? '';
+  const embeddingModel = pickConfigString(options.embeddingModel) ?? pickConfigString(options.embedding_model)
+    ?? pickConfigString(env.AGY_CONTEXT_EMBEDDING_MODEL) ?? pickConfigString(localData.embeddingModel) ?? pickConfigString(localData.embedding_model) ?? '';
+  const embeddingApiKey = pickConfigString(options.embeddingApiKey) ?? pickConfigString(options.embedding_api_key)
+    ?? pickConfigString(env.AGY_CONTEXT_EMBEDDING_API_KEY) ?? '';
+  const rawTimeout = options.embeddingTimeoutMs ?? options.embedding_timeout_ms
+    ?? pickConfigString(env.AGY_CONTEXT_EMBEDDING_TIMEOUT_MS) ?? localData.embeddingTimeoutMs ?? localData.embedding_timeout_ms;
   const embeddingTimeoutMs = clampEmbeddingTimeoutMs(rawTimeout);
   const allowRemoteEmbedding = parseBoolFlag(
     options.allowRemoteEmbedding ?? options.allow_remote_embedding,
     env.AGY_CONTEXT_ALLOW_REMOTE_EMBEDDING,
+    localData.allowRemoteEmbedding === true || localData.allow_remote_embedding === true,
   );
 
   return {
