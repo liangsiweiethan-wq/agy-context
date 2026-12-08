@@ -53,6 +53,10 @@ function countOccurrences(haystack, needle) {
   return count;
 }
 
+export function resolveDefaultSearchMs(mode, targetKind, semCfg) {
+  if (mode === 'regex') return targetKind === 'single' ? 1500 : 2000;
+  return (mode === 'semantic' || mode === 'hybrid') && Number.isFinite(semCfg?.timeout_ms) ? Math.max(5000, semCfg.timeout_ms + 1000) : 5000;
+}
 function parseStepBound(val, name) {
   if (val === undefined) return null;
   assertArg(Number.isSafeInteger(val) && val >= 0, `${name} must be >= 0`);
@@ -102,7 +106,7 @@ function parseSearchParams(params, envOpts = {}) {
     assertArg(afterStep === null || beforeStep === null || afterStep <= beforeStep, 'after_step must be <= before_step');
   }
 
-  const defaultMs = mode === 'regex' ? (targetKind === 'single' ? 1500 : 2000) : 5000;
+  const defaultMs = resolveDefaultSearchMs(mode, targetKind, resolved.semCfg);
   const rawDeadline = params.deadline_ms ?? params.deadlineMs ?? envOpts?.deadline_ms ?? envOpts?.deadlineMs;
   if (rawDeadline !== undefined) assertArg(typeof rawDeadline === 'number' && Number.isFinite(rawDeadline) && rawDeadline > 0, 'deadline_ms must be > 0');
   return {

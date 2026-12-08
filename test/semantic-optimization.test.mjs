@@ -10,7 +10,7 @@ import { closeDbQuietly, openIndexDb } from '../src/index/db.mjs';
 import { syncConversationSteps } from '../src/index/sync.mjs';
 import { runDoctor } from '../src/mcp/server.mjs';
 import { executeToolCall } from '../src/mcp/tools.mjs';
-import { searchTranscripts } from '../src/search/fts.mjs';
+import { resolveDefaultSearchMs, searchTranscripts } from '../src/search/fts.mjs';
 import { fuseWithRrf } from '../src/search/rank.mjs';
 import { clearQueryVectorCache } from '../src/semantic/query-cache.mjs';
 import { searchSemanticCandidates } from '../src/semantic/vector.mjs';
@@ -334,5 +334,14 @@ describe('semantic optimization, auto-hybrid, MRL, query cache & warmup contract
     assert.equal(switchRes.ok, true);
     assert.equal(switchRes.steps_already_cached, 0);
     assert.equal(switchRes.steps_embedded, 2);
+  });
+
+  it('scales default search deadline with embeddingTimeoutMs for hybrid/semantic while keeping fts/regex caps', () => {
+    assert.equal(resolveDefaultSearchMs('hybrid', 'single', { timeout_ms: 15000 }), 16000);
+    assert.equal(resolveDefaultSearchMs('semantic', 'wildcard', { timeout_ms: 12000 }), 13000);
+    assert.equal(resolveDefaultSearchMs('hybrid', 'single', { timeout_ms: 4000 }), 5000);
+    assert.equal(resolveDefaultSearchMs('fts', 'single', { timeout_ms: 15000 }), 5000);
+    assert.equal(resolveDefaultSearchMs('regex', 'single', { timeout_ms: 15000 }), 1500);
+    assert.equal(resolveDefaultSearchMs('regex', 'wildcard', { timeout_ms: 15000 }), 2000);
   });
 });

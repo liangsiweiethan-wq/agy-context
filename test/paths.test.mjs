@@ -17,6 +17,7 @@ import {
   ensurePrivateDataDir,
   openTranscriptFileSafe,
   openTranscriptReadOnly,
+  pathsOverlap,
   resolveBrainRoots,
   resolveDataDir,
   resolveGuardDbPath,
@@ -278,5 +279,12 @@ describe('paths containment & permission contracts', () => {
     } finally {
       closeDbQuietly(opened.db);
     }
+  });
+
+  it('distinguishes sibling directories in pathsOverlap while catching equal and nested paths', (t) => {
+    const { brainDir, dataDir } = makeSandbox(t, 'agy-ctx-overlap-');
+    assert.equal(pathsOverlap(dataDir, brainDir), false);
+    assert.equal(pathsOverlap(brainDir, brainDir), true);
+    assert.equal(pathsOverlap(join(brainDir, 'nested'), brainDir), true);
   });
 });

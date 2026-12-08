@@ -52,7 +52,7 @@ function resolveRealishPath(targetPath) {
 }
 
 function getRealIdentity(targetPath) {
-  try { const st = statSync(realpathSync(targetPath)); return `${String(st.dev)}:${String(st.ino)}`; } catch { return null; }
+  try { const st = statSync(realpathSync(targetPath), { bigint: true }); return st.ino > 0n ? `${st.dev}:${st.ino}` : null; } catch { return null; }
 }
 
 function collectAncestorIdentities(targetPath) {
