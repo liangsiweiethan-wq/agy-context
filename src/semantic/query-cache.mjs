@@ -18,6 +18,8 @@ export function makeQueryCacheKey(config, queryText) {
     config?.model || 'default',
     Number.isInteger(config?.dimensions) ? config.dimensions : null,
     typeof config?.query_instruction === 'string' ? config.query_instruction.trim() : '',
+    typeof config?.query_input_type === 'string' ? config.query_input_type.trim() : '',
+    typeof config?.truncate === 'string' ? config.truncate.trim() : '',
     typeof queryText === 'string' ? queryText : String(queryText ?? ''),
   ]);
   return createHash('sha256').update(payload, 'utf8').digest('hex');

@@ -175,6 +175,8 @@ export function runDoctor(opts = {}) {
         model: semCfg.model || null,
         dimensions: semCfg.dimensions ?? null,
         query_instruction_set: Boolean(semCfg.query_instruction),
+        ...(semCfg.query_input_type || semCfg.passage_input_type ? { input_type: { query: semCfg.query_input_type || null, passage: semCfg.passage_input_type || null } } : {}),
+        ...(semCfg.truncate ? { truncate: semCfg.truncate } : {}),
         min_score: semCfg.min_score ?? 0,
         default_mode: semCfg.default_search_mode === 'fts' ? 'fts' : 'hybrid',
         loopback_ok: Boolean(semCfg.is_loopback ?? semCfg.loopback_ok ?? true),

@@ -106,14 +106,20 @@ export function upsertStepEmbeddings(db, items, vectors, model, dims, source = '
   } catch (err) { try { db.exec('ROLLBACK;'); } catch { /* ignore */ } throw err; }
 }
 
-export function normalizeEndpointScope(endpoint, dimensions = null) {
-  const suffix = Number.isInteger(dimensions) ? `#dims=${dimensions}` : '';
+export function normalizeEndpointScope(endpoint, dimensions = null, scopeOpts = null) {
+  const parts = [];
+  if (Number.isInteger(dimensions)) parts.push(`dims=${dimensions}`);
+  const pit = typeof scopeOpts?.passage_input_type === 'string' ? scopeOpts.passage_input_type.trim() : '';
+  const tr = typeof scopeOpts?.truncate === 'string' ? scopeOpts.truncate.trim() : '';
+  if (pit) parts.push(`it=${encodeURIComponent(pit)}`);
+  if (tr) parts.push(`tr=${encodeURIComponent(tr)}`);
+  const suffix = parts.length > 0 ? `#${parts.join('&')}` : '';
   try { const u = new URL(endpoint); return sha256Hex(`${u.origin}${u.pathname}${u.search}${suffix}`); }
   catch { return endpoint ? sha256Hex(`${String(endpoint)}${suffix}`) : ''; }
 }
 
-export function ensureEndpointCacheScope(db, model, endpoint, dimensions = null) {
-  const scopeVal = normalizeEndpointScope(endpoint, dimensions);
+export function ensureEndpointCacheScope(db, model, endpoint, dimensions = null, scopeOpts = null) {
+  const scopeVal = normalizeEndpointScope(endpoint, dimensions, scopeOpts);
   if (!scopeVal) return '';
   const key = `embedding_endpoint:${model}`;
   const cur = db.prepare('SELECT value FROM meta WHERE key = ?').get(key)?.value ?? null;
@@ -293,7 +299,7 @@ export async function searchSemanticCandidates(db, targetConversationIds, queryT
     }
     throw err;
   }
-  const queryDims = queryVec.length, endpointScope = ensureEndpointCacheScope(db, config.model, config.endpoint, config.dimensions);
+  const queryDims = queryVec.length, endpointScope = ensureEndpointCacheScope(db, config.model, config.endpoint, config.dimensions, config);
   let { metaRows, vectorByStepId, partial, hasMissing, scopeChanged, missingLoaded, activeIds } = loadScopedCandidates(db, ids, { role, source, includeSystem, afterStep, beforeStep, hybridMode }, config.model, queryDims, endpointScope, sessionMetaById);
   if (scopeChanged || activeIds.length === 0) return { candidates: [], total_matches: 0, partial: true, executed_ids: [] };
 
@@ -315,6 +321,7 @@ export async function searchSemanticCandidates(db, targetConversationIds, queryT
         vecs = await embedTexts(batch.map((b) => b.text), config, deadlineAt);
       } catch (err) {
         if (err?.code === 'EMBEDDING_TIMEOUT' || (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt)) { partial = true; break; }
+        if (err?.statusCode === 422) { uncachedSkipped += batch.length; partial = true; continue; }
         throw err;
       }
       const validItems = [], validVecs = [];

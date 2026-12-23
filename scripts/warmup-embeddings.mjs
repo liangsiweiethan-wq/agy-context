@@ -18,6 +18,7 @@ function printHelp() {
     '  --delay-ms <N>        Delay between batches in ms (default: 150)',
     '  --retry <N>           Max retries on HTTP 429/5xx/timeout (default: 3)',
     '  --prune-stale-dims    Delete cached vectors whose dims != configured dimensions',
+    '  --prune-other-models  Delete cached vectors belonging to other models',
     '  --dry-run             Show pending counts without calling the embedding endpoint',
     '  --stats               Print current index/vector coverage stats and exit',
     '  --help, -h            Show this help',
@@ -32,7 +33,7 @@ function readNextInt(argv, idx, flag) {
 }
 
 export function parseArgs(argv) {
-  const opts = { recent: 30, all: false, includeTools: false, dryRun: false, stats: false, pruneStaleDims: false, help: false };
+  const opts = { recent: 30, all: false, includeTools: false, dryRun: false, stats: false, pruneStaleDims: false, pruneOtherModels: false, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--help' || a === '-h') opts.help = true;
@@ -41,6 +42,7 @@ export function parseArgs(argv) {
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--stats') opts.stats = true;
     else if (a === '--prune-stale-dims') opts.pruneStaleDims = true;
+    else if (a === '--prune-other-models') opts.pruneOtherModels = true;
     else if (a === '--recent') { opts.recent = readNextInt(argv, i, a); i += 1; }
     else if (a === '--batch-size') { opts.batchSize = readNextInt(argv, i, a); i += 1; }
     else if (a === '--max-steps') { opts.maxSteps = readNextInt(argv, i, a); i += 1; }

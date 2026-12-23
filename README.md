@@ -2,7 +2,7 @@
 
 [English](./README.en.md) | [安全与隐私说明](./SECURITY.md) | [更新日志](./CHANGELOG.md)
 
-面向 Antigravity 的**零外部依赖**统一记忆与上下文守护插件（v2.0.0）：将 `agy-transcript-search` 与 `agy-context-guard` 合二为一，完全基于 Node.js `>= 22.17.0` 内置模块（`node:sqlite`、`node:worker_threads`、`node:fs`、`node:child_process` 与固定环回 `node:http` / `node:https`）构建。一方面通过本地 stdio MCP 服务 `ctx` 提供全量会话目录、双语 FTS5 + ReDoS 安全正则 + 可选本地语义混合检索、批量步骤回读与时间线浏览；另一方面通过 `PreInvocation` Hook 在上下文压缩（`/compact`）与高水位阶段提供低侵入状态回水（`<= 12,000` UTF-8 字节）、多轮压缩预警与启发式分叉历史恢复。
+面向 Antigravity 的**零外部依赖**统一记忆与上下文守护插件（v2.0.1）：将 `agy-transcript-search` 与 `agy-context-guard` 合二为一，完全基于 Node.js `>= 22.17.0` 内置模块（`node:sqlite`、`node:worker_threads`、`node:fs`、`node:child_process` 与固定环回 `node:http` / `node:https`）构建。一方面通过本地 stdio MCP 服务 `ctx` 提供全量会话目录、双语 FTS5 + ReDoS 安全正则 + 可选本地语义混合检索、批量步骤回读与时间线浏览；另一方面通过 `PreInvocation` Hook 在上下文压缩（`/compact`）与高水位阶段提供低侵入状态回水（`<= 12,000` UTF-8 字节）、多轮压缩预警与启发式分叉历史恢复。
 
 ---
 
@@ -199,7 +199,7 @@ export AGY_CONTEXT_EMBEDDING_ENDPOINT="http://127.0.0.1:8080/v1/embeddings"
 export AGY_CONTEXT_EMBEDDING_MODEL="bge-m3"
 ```
 
-> 可选持久化配置：也可在 `<PLUGIN_DATA>/config.local.json` 中配置非敏感参数（`embeddingEndpoint`、`embeddingModel`、`embeddingDimensions`、`embeddingQueryInstruction`、`embeddingMinScore`、`defaultSearchMode`、`embeddingTimeoutMs`、`allowRemoteEmbedding`、`cacheMaxMb`），环境变量优先级更高，且插件升级或重装会保留该文件；API Key（`AGY_CONTEXT_EMBEDDING_API_KEY`）仅支持从环境变量读取，不会从本地配置文件加载。可用 `npm run warmup-embeddings -- --recent 50` 提前预热最近会话向量缓存。
+> 可选持久化配置：也可在 `<PLUGIN_DATA>/config.local.json` 中配置非敏感参数（`embeddingEndpoint`、`embeddingModel`、`embeddingDimensions`、`embeddingQueryInstruction`、`embeddingQueryInputType`、`embeddingPassageInputType`、`embeddingTruncate`、`embeddingMinScore`、`defaultSearchMode`、`embeddingTimeoutMs`、`allowRemoteEmbedding`、`cacheMaxMb`），环境变量优先级更高，且插件升级或重装会保留该文件；API Key（`AGY_CONTEXT_EMBEDDING_API_KEY`）仅支持从环境变量读取，不会从本地配置文件加载。可用 `npm run warmup-embeddings -- --recent 50` 提前预热最近会话向量缓存（切换模型时可加 `--prune-other-models` 清理旧模型向量）。
 > 若需要个性化本地重锚提示，可在 `<dataDir>/reanchor.local.md` 创建常规非符号链接文件（`<= 2048` 字节），守护 Hook 将优先读取该文件并在 `uninstall.mjs --purge-data` 时自动保留。
 
 ---

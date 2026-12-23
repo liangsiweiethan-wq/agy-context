@@ -208,6 +208,11 @@ function parseQueryInstruction(raw) {
   return clean.length > 512 ? clean.slice(0, 512).trim() : clean;
 }
 
+function parseOptionalToken(raw) {
+  const clean = pickConfigString(raw)?.replace(/\0/g, '').trim() ?? '';
+  return clean.length > 64 ? clean.slice(0, 64).trim() : clean;
+}
+
 function parseDefaultSearchMode(raw) {
   if (typeof raw !== 'string') return 'auto';
   const norm = raw.trim().toLowerCase();
@@ -258,6 +263,18 @@ export function resolveRuntimeConfig(opts = {}) {
     options.embeddingQueryInstruction ?? options.embedding_query_instruction
       ?? env.AGY_CONTEXT_EMBEDDING_QUERY_INSTRUCTION ?? localData.embeddingQueryInstruction ?? localData.embedding_query_instruction,
   );
+  const embeddingQueryInputType = parseOptionalToken(
+    options.embeddingQueryInputType ?? options.embedding_query_input_type
+      ?? env.AGY_CONTEXT_EMBEDDING_QUERY_INPUT_TYPE ?? localData.embeddingQueryInputType ?? localData.embedding_query_input_type,
+  );
+  const embeddingPassageInputType = parseOptionalToken(
+    options.embeddingPassageInputType ?? options.embedding_passage_input_type
+      ?? env.AGY_CONTEXT_EMBEDDING_PASSAGE_INPUT_TYPE ?? localData.embeddingPassageInputType ?? localData.embedding_passage_input_type,
+  );
+  const embeddingTruncate = parseOptionalToken(
+    options.embeddingTruncate ?? options.embedding_truncate
+      ?? env.AGY_CONTEXT_EMBEDDING_TRUNCATE ?? localData.embeddingTruncate ?? localData.embedding_truncate,
+  );
   const embeddingMinScore = parseMinScore(
     options.embeddingMinScore ?? options.embedding_min_score
       ?? env.AGY_CONTEXT_EMBEDDING_MIN_SCORE ?? localData.embeddingMinScore ?? localData.embedding_min_score,
@@ -287,6 +304,9 @@ export function resolveRuntimeConfig(opts = {}) {
     allow_remote_embedding: allowRemoteEmbedding,
     embedding_dimensions: embeddingDimensions,
     embedding_query_instruction: embeddingQueryInstruction,
+    embedding_query_input_type: embeddingQueryInputType,
+    embedding_passage_input_type: embeddingPassageInputType,
+    embedding_truncate: embeddingTruncate,
     embedding_min_score: embeddingMinScore,
     default_search_mode: defaultSearchMode,
   };

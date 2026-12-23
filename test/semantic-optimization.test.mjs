@@ -13,6 +13,7 @@ import { executeToolCall } from '../src/mcp/tools.mjs';
 import { resolveDefaultSearchMs, searchTranscripts } from '../src/search/fts.mjs';
 import { fuseWithRrf } from '../src/search/rank.mjs';
 import { clearQueryVectorCache } from '../src/semantic/query-cache.mjs';
+import { embedTexts } from '../src/semantic/provider.mjs';
 import { searchSemanticCandidates } from '../src/semantic/vector.mjs';
 import { inspectEmbeddingStats, warmupEmbeddings } from '../src/semantic/warmup.mjs';
 import { makeSandbox, writeTranscript } from './helpers/sandbox.mjs';
@@ -343,5 +344,52 @@ describe('semantic optimization, auto-hybrid, MRL, query cache & warmup contract
     assert.equal(resolveDefaultSearchMs('fts', 'single', { timeout_ms: 15000 }), 5000);
     assert.equal(resolveDefaultSearchMs('regex', 'single', { timeout_ms: 15000 }), 1500);
     assert.equal(resolveDefaultSearchMs('regex', 'wildcard', { timeout_ms: 15000 }), 2000);
+  });
+
+  it('prunes stale/other models safely after FTS5 >2^53 rowid and flags unset-dim intra-batch mismatch', async (t) => {
+    clearQueryVectorCache();
+    const { brainDir, dataDir } = makeSandbox(t, 'agy-ctx-opt-prune-');
+    const cid = 'conv-prune-bigrowid';
+    writeTranscript(brainDir, cid, [
+      { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: '2026-12-01T10:00:00Z', content: 'Alpha prune check' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:01:00Z', content: 'Beta prune check' },
+    ]);
+    const srv = http.createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}');
+        const inputs = Array.isArray(parsed.input) ? parsed.input : [parsed.input];
+        const dim = parsed.dimensions ?? 8;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: inputs.map((_, i) => ({ index: i, embedding: new Array(dim).fill(0.25) })) }));
+      });
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    trackAndCloseServer(t, srv);
+    const ep = `http://127.0.0.1:${srv.address().port}/v1/embeddings`;
+    const baseEnv = { AGY_CONTEXT_EMBEDDING_ENDPOINT: ep, AGY_CONTEXT_EMBEDDING_MODEL: 'old-model', AGY_CONTEXT_EMBEDDING_DIMENSIONS: '8' };
+    await warmupEmbeddings({ recent: 5, delayMs: 0 }, { brainDir, dataDir, env: baseEnv });
+    const { db } = openIndexDb({ brainDir, dataDir, env: baseEnv });
+    try {
+      const row = db.prepare('SELECT id FROM steps WHERE conversation_id = ? LIMIT 1').get(cid);
+      db.exec('BEGIN IMMEDIATE;');
+      db.prepare('DELETE FROM steps_fts WHERE rowid = ?').run(row.id);
+      db.exec('COMMIT;');
+      assert.ok(db.prepare('SELECT last_insert_rowid() AS r').get().r >= 0);
+    } finally { closeDbQuietly(db); }
+    const pruned = await warmupEmbeddings(
+      { recent: 5, delayMs: 0, pruneOtherModels: true, pruneStaleDims: true },
+      { brainDir, dataDir, env: { AGY_CONTEXT_EMBEDDING_ENDPOINT: ep, AGY_CONTEXT_EMBEDDING_MODEL: 'new-model', AGY_CONTEXT_EMBEDDING_DIMENSIONS: '8' } },
+    );
+    assert.equal(pruned.ok, true);
+    assert.equal(pruned.pruned_other_models, 2);
+    await assert.rejects(
+      () => embedTexts(['a', 'b'], { enabled: true, endpoint: ep, model: 'm', allow_remote: false, timeout_ms: 2000 }, Infinity, {
+        fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ data: [{ index: 0, embedding: new Array(8).fill(0.1) }, { index: 1, embedding: new Array(16).fill(0.1) }] }) }),
+      }),
+      (err) => err?.code === 'EMBEDDING_DIMENSION_MISMATCH',
+    );
   });
 });

@@ -4,15 +4,29 @@ All notable changes to `agy-context` (and its predecessors `agy-transcript-searc
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.1] - 2026-12-07
+## [2.0.1] - 2026-12-23
+
+### Added
+
+- **Asymmetric Embedding Parameters & Model Hygiene (`src/core/config.mjs`, `src/semantic/provider.mjs`, `src/semantic/query-cache.mjs`, `src/semantic/vector.mjs`, `src/semantic/warmup.mjs`, `scripts/warmup-embeddings.mjs`)**:
+  - Added optional `embeddingQueryInputType` / `AGY_CONTEXT_EMBEDDING_QUERY_INPUT_TYPE`, `embeddingPassageInputType` / `AGY_CONTEXT_EMBEDDING_PASSAGE_INPUT_TYPE`, and `embeddingTruncate` / `AGY_CONTEXT_EMBEDDING_TRUNCATE` passthrough for OpenAI-compatible/NIM endpoints (omitted when unset or overridden with empty env vars; isolated in query cache keys and endpoint scopes; surfaced by `--doctor` when configured).
+  - Added `--prune-other-models` (`pruneOtherModels`) to remove cached vectors and stale `embedding_endpoint:*` metadata rows from other models atomically, plus `stale_model_rows` reporting in `--dry-run`.
+- **Semantic Hybrid Defaults & Offline Warmup (`9cfddde`, `794e34f`)**:
+  - Added `config.local.json` support (env overrides take precedence, API keys stay env-only), foreign `PLUGIN_DATA` ignoring, auto-hybrid default mode, MRL `embeddingDimensions`, `embeddingQueryInstruction`, RRF hybrid bonus, and `scripts/warmup-embeddings.mjs`.
+- **Context Guard Sweet-Spot Latch (`2443877`, `ac19df3`)**:
+  - Locked `150k` sweet-spot stop prompt across transcript wipes, set `ctx_sessions`/`ctx_timeline` lazy, and slimmed bundled `rules/AGENTS.md`.
 
 ### Fixed
 
 - Fixed `RangeError [ERR_OUT_OF_RANGE]` on `node:sqlite` `.run()` when FTS5 `contentless_delete=1` internal shadow rows (`steps_fts_data`) leave SQLite connection-level `sqlite3_last_insert_rowid() > Number.MAX_SAFE_INTEGER` (`2^53 - 1`), by routing `index.sqlite` write statements through `prepareWrite` (`stmt.setReadBigInts(true)`).
+- Honored `embeddingTimeoutMs` inside search deadlines and switched Windows inode identity comparisons to `bigint` (`d5d8d4b`).
+- Hardened `normalizeEndpointScope` by URL-encoding `passage_input_type` and `truncate` with `encodeURIComponent` to prevent delimiter collisions (preserving identical hashes for standard alphanumeric tokens).
+- Isolated HTTP `422` multi-item warmup batches via single-item fallback (while skipping `422` inline batches cleanly in online hybrid search with `partial: true`), stopped warmup immediately on fatal errors (`400`/`401`/`402`/`403`/`EMBEDDING_DIMENSION_MISMATCH`) including inside the `422` single-item fallback loop, and aborted on cross-batch dimension drift when `dimensions` is unset.
 
 ### Changed
 
 - Optimized `syncConversationSteps` (`src/index/sync.mjs`) to only run `DELETE FROM step_embeddings` and `DELETE FROM steps_fts` when updating an existing `(conversation_id, step_index)`, avoiding unnecessary delete tombstones and extra FTS5 write I/O on brand-new step inserts.
+- Unified `README.en.md`, `scripts/check.mjs`, root `AGENTS.md`, and `<= 400` LOC test splits (`ec51362`).
 
 ## [2.0.0] - 2026-12-07
 

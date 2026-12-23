@@ -1,6 +1,7 @@
 import { statSync } from 'node:fs';
 import { clampInt, makeCodedError, VALID_SOURCES } from '../core/config.mjs';
 import { validateConversationId } from '../core/paths.mjs';
+import { prepareWrite } from '../core/sqlite.mjs';
 import { refreshSessionCatalog } from '../index/catalog.mjs';
 import { closeDbQuietly, openIndexDb, openIndexDbReadOnly } from '../index/db.mjs';
 import { syncConversationSteps } from '../index/sync.mjs';
@@ -10,6 +11,13 @@ import { ensureEndpointCacheScope, MAX_STEP_EMBED_CHARS, normalizeEndpointScope,
 
 const CORE_TYPES_SQL = "s.type IN ('USER_INPUT', 'PLANNER_RESPONSE', 'ERROR_MESSAGE')";
 const RETRYABLE_HTTP = (err) => err?.statusCode === 429 || (err?.statusCode >= 500 && err?.statusCode < 600) || err?.code === 'EMBEDDING_TIMEOUT';
+const isFatalWarmupError = (err) => (
+  err?.code === 'EMBEDDING_DIMENSION_MISMATCH'
+  || err?.statusCode === 400
+  || err?.statusCode === 401
+  || err?.statusCode === 402
+  || err?.statusCode === 403
+);
 const sleepMs = (ms) => (ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve());
 
 /** Read-only summary of indexed sessions, core turns, cached embeddings, and DB size. */
@@ -124,6 +132,7 @@ export async function warmupEmbeddings(opts = {}, envOpts = {}) {
   const maxRetries = clampInt(opts.maxRetries ?? opts.max_retries, 0, 6, 3);
   const dryRun = Boolean(opts.dryRun ?? opts.dry_run);
   const pruneStaleDims = Boolean(opts.pruneStaleDims ?? opts.prune_stale_dims);
+  const pruneOtherModels = Boolean(opts.pruneOtherModels ?? opts.prune_other_models);
   const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
 
   const { db, db_path } = openIndexDb(envOpts);
@@ -146,12 +155,13 @@ export async function warmupEmbeddings(opts = {}, envOpts = {}) {
     }
 
     if (dryRun) {
-      const nextScope = normalizeEndpointScope(config.endpoint, config.dimensions);
+      const nextScope = normalizeEndpointScope(config.endpoint, config.dimensions, config);
       const curScope = db.prepare('SELECT value FROM meta WHERE key = ?').get(`embedding_endpoint:${config.model}`)?.value ?? null;
       const scopeChanged = Boolean(curScope && nextScope && curScope !== nextScope);
       const staleCnt = Number.isInteger(config.dimensions)
         ? Number(db.prepare('SELECT COUNT(*) AS cnt FROM step_embeddings WHERE model = ? AND dims != ?').get(config.model, config.dimensions)?.cnt ?? 0)
         : 0;
+      const staleModelCnt = Number(db.prepare('SELECT COUNT(*) AS cnt FROM step_embeddings WHERE model != ?').get(config.model)?.cnt ?? 0);
       const { alreadyCached, missing } = selectMissingSteps(db, syncedIds, { model: config.model, dims: config.dimensions, includeTools, maxSteps, scopeChanged });
       const estBytesPerVec = Number.isInteger(config.dimensions) ? config.dimensions * 4 : 4096 * 4;
       return {
@@ -163,43 +173,77 @@ export async function warmupEmbeddings(opts = {}, envOpts = {}) {
         steps_already_cached: alreadyCached,
         steps_to_embed: missing.length,
         stale_dim_rows: staleCnt,
+        stale_model_rows: staleModelCnt,
         estimated_mb: Number(((missing.length * estBytesPerVec) / (1024 * 1024)).toFixed(2)),
       };
     }
 
-    const endpointScope = ensureEndpointCacheScope(db, config.model, config.endpoint, config.dimensions);
-    let prunedStaleDims = 0;
+    const endpointScope = ensureEndpointCacheScope(db, config.model, config.endpoint, config.dimensions, config);
+    let prunedStaleDims = 0, prunedOtherModels = 0;
     if (pruneStaleDims && Number.isInteger(config.dimensions)) {
-      prunedStaleDims = Number(db.prepare('DELETE FROM step_embeddings WHERE model = ? AND dims != ?').run(config.model, config.dimensions)?.changes ?? 0);
+      prunedStaleDims = Number(prepareWrite(db, 'DELETE FROM step_embeddings WHERE model = ? AND dims != ?').run(config.model, config.dimensions)?.changes ?? 0);
+    }
+    if (pruneOtherModels) {
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        prunedOtherModels = Number(prepareWrite(db, 'DELETE FROM step_embeddings WHERE model != ?').run(config.model)?.changes ?? 0);
+        prepareWrite(db, "DELETE FROM meta WHERE key LIKE 'embedding_endpoint:%' AND key != ?").run(`embedding_endpoint:${config.model}`);
+        db.exec('COMMIT;');
+      } catch (err) { try { db.exec('ROLLBACK;'); } catch { /* ignore */ } throw err; }
     }
 
     const { alreadyCached, missing } = selectMissingSteps(db, syncedIds, { model: config.model, dims: config.dimensions, includeTools, maxSteps });
 
     let stepsEmbedded = 0, stepsFailed = 0, resolvedDims = config.dimensions ?? null, lastError = null;
+    const persistBatch = (items, vecs) => {
+      const dims = vecs[0]?.length ?? 0;
+      if (!resolvedDims && dims > 0) resolvedDims = dims;
+      const validItems = [], validVecs = [];
+      let dimMismatch = 0;
+      for (let j = 0; j < items.length; j += 1) {
+        const v = vecs[j];
+        if (v && v.length === resolvedDims) { validItems.push(items[j]); validVecs.push(new Float32Array(v)); }
+        else dimMismatch += 1;
+      }
+      if (dimMismatch > 0) {
+        stepsFailed += items.length;
+        lastError = 'EMBEDDING_DIMENSION_MISMATCH';
+        return true;
+      }
+      if (validItems.length === 0) return false;
+      const up = upsertStepEmbeddings(db, validItems, validVecs, config.model, resolvedDims, source, endpointScope, sessionMetaById);
+      if (up.scopeChanged) {
+        stepsFailed += items.length;
+        lastError = 'ENDPOINT_SCOPE_CHANGED';
+        return true;
+      }
+      stepsEmbedded += up.persistedIds.size;
+      return false;
+    };
     for (let i = 0; i < missing.length; i += batchSize) {
       const batch = missing.slice(i, i + batchSize);
       try {
         const vecs = await embedBatchWithRetry(batch.map((b) => b.text), config, { maxRetries, delayMs });
-        const dims = vecs[0]?.length ?? 0;
-        if (!resolvedDims && dims > 0) resolvedDims = dims;
-        const validItems = [], validVecs = [];
-        for (let j = 0; j < batch.length; j += 1) {
-          const v = vecs[j];
-          if (v && v.length === resolvedDims) { validItems.push(batch[j]); validVecs.push(new Float32Array(v)); }
-        }
-        if (validItems.length > 0) {
-          const up = upsertStepEmbeddings(db, validItems, validVecs, config.model, resolvedDims, source, endpointScope, sessionMetaById);
-          if (up.scopeChanged) {
-            stepsFailed += batch.length;
-            lastError = 'ENDPOINT_SCOPE_CHANGED';
-            break;
-          }
-          stepsEmbedded += up.persistedIds.size;
-        }
+        if (persistBatch(batch, vecs)) break;
       } catch (err) {
-        stepsFailed += batch.length;
-        lastError = err?.code || String(err?.message || err);
-        if (err?.code === 'EMBEDDING_DIMENSION_MISMATCH' || err?.statusCode === 401 || err?.statusCode === 403) break;
+        if (err?.statusCode === 422 && batch.length > 1) {
+          let abortWarmup = false;
+          for (const item of batch) {
+            try {
+              const singleVecs = await embedBatchWithRetry([item.text], config, { maxRetries, delayMs });
+              if (persistBatch([item], singleVecs)) { abortWarmup = true; break; }
+            } catch (singleErr) {
+              stepsFailed += 1;
+              lastError = singleErr?.code || String(singleErr?.message || singleErr);
+              if (isFatalWarmupError(singleErr)) { abortWarmup = true; break; }
+            }
+          }
+          if (abortWarmup) break;
+        } else {
+          stepsFailed += batch.length;
+          lastError = err?.code || String(err?.message || err);
+          if (isFatalWarmupError(err)) break;
+        }
       }
       if (onProgress) onProgress({ done: Math.min(i + batch.length, missing.length), total: missing.length, embedded: stepsEmbedded, failed: stepsFailed });
       if (i + batchSize < missing.length && delayMs > 0) await sleepMs(delayMs);
@@ -217,6 +261,7 @@ export async function warmupEmbeddings(opts = {}, envOpts = {}) {
       steps_embedded: stepsEmbedded,
       steps_failed: stepsFailed,
       pruned_stale_dims: prunedStaleDims,
+      pruned_other_models: prunedOtherModels,
       elapsed_ms: Date.now() - t0,
       db_size_mb: Number((dbBytes / (1024 * 1024)).toFixed(2)),
       ...(lastError ? { error: lastError } : {}),

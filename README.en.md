@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | [Security & Privacy](./SECURITY.md) | [Changelog](./CHANGELOG.md)
 
-A **zero-dependency** unified memory and context-guard plugin (v2.0.0) for Antigravity, consolidating `agy-transcript-search` and `agy-context-guard` onto Node.js `>= 22.17.0` built-in APIs (`node:sqlite`, `node:worker_threads`, `node:fs`, `node:child_process`, and loopback-pinned `node:http` / `node:https`). It combines a local stdio MCP server (`ctx`) for full dual-root catalog discovery, bilingual FTS5 + ReDoS-safe regex + optional local semantic hybrid search, batch reading, and timelines with a fail-open `PreInvocation` hook for lean post-compaction rehydration (`<= 12,000` UTF-8 bytes), token watermark alerts, and heuristic fork history recovery.
+A **zero-dependency** unified memory and context-guard plugin (v2.0.1) for Antigravity, consolidating `agy-transcript-search` and `agy-context-guard` onto Node.js `>= 22.17.0` built-in APIs (`node:sqlite`, `node:worker_threads`, `node:fs`, `node:child_process`, and loopback-pinned `node:http` / `node:https`). It combines a local stdio MCP server (`ctx`) for full dual-root catalog discovery, bilingual FTS5 + ReDoS-safe regex + optional local semantic hybrid search, batch reading, and timelines with a fail-open `PreInvocation` hook for lean post-compaction rehydration (`<= 12,000` UTF-8 bytes), token watermark alerts, and heuristic fork history recovery.
 
 ---
 
@@ -195,7 +195,7 @@ export AGY_CONTEXT_EMBEDDING_ENDPOINT="http://127.0.0.1:8080/v1/embeddings"
 export AGY_CONTEXT_EMBEDDING_MODEL="bge-m3"
 ```
 
-> Optional local config: you can persist non-secret settings (`embeddingEndpoint`, `embeddingModel`, `embeddingDimensions`, `embeddingQueryInstruction`, `embeddingMinScore`, `defaultSearchMode`, `embeddingTimeoutMs`, `allowRemoteEmbedding`, `cacheMaxMb`) in `<PLUGIN_DATA>/config.local.json`; environment variables take precedence, plugin updates preserve this file, and API keys (`AGY_CONTEXT_EMBEDDING_API_KEY`) must remain env-only. Run `npm run warmup-embeddings -- --recent 50` to pre-embed recent conversations for instant hybrid recall.
+> Optional local config: you can persist non-secret settings (`embeddingEndpoint`, `embeddingModel`, `embeddingDimensions`, `embeddingQueryInstruction`, `embeddingQueryInputType`, `embeddingPassageInputType`, `embeddingTruncate`, `embeddingMinScore`, `defaultSearchMode`, `embeddingTimeoutMs`, `allowRemoteEmbedding`, `cacheMaxMb`) in `<PLUGIN_DATA>/config.local.json`; environment variables take precedence, plugin updates preserve this file, and API keys (`AGY_CONTEXT_EMBEDDING_API_KEY`) must remain env-only. Run `npm run warmup-embeddings -- --recent 50` to pre-embed recent conversations for instant hybrid recall (pass `--prune-other-models` when switching models).
 > To customize the trailing Section 5 post-compaction note locally without modifying repository files, place a regular non-symlink file (`<= 2048` bytes) at `<dataDir>/reanchor.local.md`. It is preserved across `uninstall.mjs --purge-data` unless `--purge-local-override` is passed.
 
 ---
